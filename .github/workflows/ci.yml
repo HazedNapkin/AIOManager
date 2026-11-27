@@ -6,15 +6,36 @@ on:
   pull_request:
     branches: [beta, main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.number || github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   client:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: aiomanager_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
       - run: npm ci
       - name: API contract drift check
         run: |
@@ -26,7 +47,23 @@ jobs:
           }
       - run: npm run lint
       - run: npm run typecheck
+      - name: Production build
+        run: npm run build
+      - name: Boot transfer budget and CSP hash check
+        run: npm run check:boot-budget
+      - name: Built app boots in a real browser
+        run: npm run test:boot
+        env:
+          ENCRYPTION_KEY: test-encryption-key-32bytes-long!!
       - name: Server smoke tests (static serving, sync, hydra)
         run: npm --prefix server run test:smoke
         env:
           ENCRYPTION_KEY: test-encryption-key-32bytes-long!!
+      - name: Server smoke tests on PostgreSQL (boot, health, sync round trip)
+        run: npm --prefix server run test:smoke
+        env:
+          ENCRYPTION_KEY: test-encryption-key-32bytes-long!!
+          DB_TYPE: postgres
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/aiomanager_test
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/aiomanager_test
+          SMOKE_SERVER_PORT: '17771'

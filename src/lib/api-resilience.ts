@@ -5,7 +5,25 @@ export interface ResilientFetchOptions extends RequestInit {
     // Override for POST/PATCH that are safe to repeat (a read-shaped RPC, or one carrying an
     // idempotency key). By default only spec-idempotent methods are retried on ambiguous failures.
     idempotent?: boolean;
+    // Checked before every retry; returning false stops retrying and returns the last response.
+    shouldRetry?: () => boolean;
 }
+
+// Sync uploads carry multi-MB encrypted envelopes (avatars, backfill events); the 10 s
+// default aborts every push on a slow uplink. Budget a conservative 128 KB/s on top of a
+// generous base, capped so a stuck socket still fails within a few minutes.
+export const SYNC_UPLOAD_FLOOR_MS = 30_000;
+export const SYNC_UPLOAD_MAX_MS = 300_000;
+const SYNC_UPLOAD_CHUNK_BYTES = 128 * 1024;
+
+export function syncUploadTimeoutMs(bodyLength: number): number {
+    const sizeMs = Math.ceil(Math.max(0, bodyLength) / SYNC_UPLOAD_CHUNK_BYTES) * 1000;
+    return Math.min(SYNC_UPLOAD_FLOOR_MS + sizeMs, SYNC_UPLOAD_MAX_MS);
+}
+
+// Pull/mirror responses can be equally large with no up-front size hint, so budget a
+// generous fixed floor.
+export const SYNC_PULL_TIMEOUT_MS = 60_000;
 
 export async function resilientFetch(
     url: string,
@@ -16,6 +34,7 @@ export async function resilientFetch(
         retries = 2,
         retryDelay = 1000,
         idempotent,
+        shouldRetry,
         ...fetchOptions
     } = options;
 
@@ -28,9 +47,14 @@ export async function resilientFetch(
 
     let lastError: Error | null = null;
 
+    let lastResponse: Response | null = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
+        if (attempt > 0 && shouldRetry && !shouldRetry()) {
+            if (lastResponse) return lastResponse;
+            throw lastError ?? new Error('Request retry cancelled');
+        }
         const controller = new AbortController();
-        const id = setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), timeout);
+        const id = setTimeout(() => controller.abort(new DOMException(`Request timed out after ${Math.round(timeout / 1000)}s`, 'TimeoutError')), timeout);
 
         let combinedSignal: AbortSignal;
         if (fetchOptions.signal) {
@@ -53,6 +77,7 @@ export async function resilientFetch(
             clearTimeout(id);
 
             if (response.status === 429 && attempt < retries) {
+                lastResponse = response;
                 const retryAfter = response.headers.get('Retry-After');
                 let delay = retryDelay * Math.pow(2, attempt);
                 if (retryAfter) {
@@ -72,6 +97,7 @@ export async function resilientFetch(
             }
 
             if (response.status >= 500 && attempt < retries && isIdempotent) {
+                lastResponse = response;
                 if (import.meta.env.DEV) console.warn(`[API] Server Error ${response.status}. Retrying in ${retryDelay * Math.pow(2, attempt)}ms...`);
                 await new Promise(resolve => setTimeout(resolve, retryDelay * Math.pow(2, attempt)));
                 continue;

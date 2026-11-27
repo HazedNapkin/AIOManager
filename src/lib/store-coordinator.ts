@@ -16,7 +16,21 @@ export async function resetAllStores(options: { includeSync?: boolean } = {}): P
     Promise.resolve(useAddonStore.getState().reset()),
     import('@/store/failoverStore').then(({ useFailoverStore }) => useFailoverStore.getState().reset()),
     import('@/store/profileStore').then(({ useProfileStore }) => useProfileStore.getState().reset()),
+    import('@/store/vaultStore').then(({ useVaultStore }) => useVaultStore.getState().resetRuntime()),
     import('@/store/libraryCache').then(({ useLibraryCache }) => useLibraryCache.getState().clear()),
+    // Display-only read caches (Nuvio tabs, grid membership, avatar catalog,
+    // Stremio GetUser): a second user on a shared browser must never see them.
+    import('@/lib/display-read-cache').then(({ clearDisplayReadCache }) => clearDisplayReadCache()),
+    import('@/lib/activity-hours').then(({ resetActivityHoursCaches }) => resetActivityHoursCaches()),
+    // Activity row pipeline caches: their module roots retain the previous
+    // workspace's feed rows and sorted orders until the next Activity visit.
+    import('@/components/activity/feed-rows').then(({ resetActivityRowCaches }) => resetActivityRowCaches()),
+    import('@/lib/jellyfin/activity').then(({ resetNowStatusCaches }) => resetNowStatusCaches()),
+    import('@/hooks/useWatchHistory').then(({ resetWatchHistoryCaches }) => resetWatchHistoryCaches()),
+    import('@/lib/activity-history-rows').then(({ resetActivityHistoryRows }) => resetActivityHistoryRows()),
+    import('@/lib/utils').then(({ clearSanitizedPosterCache }) => clearSanitizedPosterCache()),
+    import('@/lib/replay-data-cache').then(({ resetReplayDataCache }) => resetReplayDataCache()),
+    import('@/lib/shared-history-rows').then(({ resetSharedHistoryRows }) => resetSharedHistoryRows()),
   ]
 
   if (includeSync) {

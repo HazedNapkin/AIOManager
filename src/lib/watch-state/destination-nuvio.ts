@@ -26,13 +26,16 @@
 //     carry them.
 import type { MigrationWriteResult, WatchStateDestination, WatchStatePatch, WatchStateRecord } from './types.ts'
 import { canonicalWatchIdentity, hasSavedWatchState, sameWatchTitle, sourceTime, watchFingerprint } from './records.ts'
+import { GlobalMatchFailure } from './failures.ts'
+import { NUVIO_SCOPE_MATCH_MESSAGES } from './error-messages.ts'
+import { assertFreshChecks, StaleChecksError } from './prewrite-fresh.ts'
 
 export type NuvioWatchRpcName = 'sync_pull_watched_items' | 'sync_pull_watch_progress' | 'sync_push_watched_items' | 'sync_push_watch_progress'
 
 export interface NuvioWatchDestinationTransport {
     /** Every RPC in this transport stays pinned to one Nuvio profile index. */
     profileIndex: number
-    rpc(fn: NuvioWatchRpcName, body: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
+    rpc(fn: NuvioWatchRpcName, body: Record<string, unknown>, signal: AbortSignal, beforeDispatch?: () => void): Promise<unknown>
 }
 
 export interface NuvioWatchDestinationOptions {
@@ -42,12 +45,22 @@ export interface NuvioWatchDestinationOptions {
     scope: string
     /** Returns a verified, profile-pinned transport; the runtime wrapper owns auth and identity re-checks. */
     open(signal: AbortSignal): Promise<NuvioWatchDestinationTransport>
+    /** Runs once before the first write of an import run (fresh token and identity check). */
+    beginRun?(signal: AbortSignal): Promise<void>
+    /**
+     * Off by default. When true, apply() may reuse the previous row's pull (its readback, or an early-exit pre-write pull
+     * with no write since) as this row's pre-write state if it is younger than reuseWindowMs. The readback after a write is never skipped.
+     */
+    reuseRecentPull?: boolean
+    reuseWindowMs?: number
+    now?: () => number
 }
 
 const CONTENT_ID = /^(?:tt\d{5,}|tmdb:\d+)$/
 const PAGE_SIZE = 1_000
 const MAX_ROWS = 5_000
 const MAX_PAGES = 100
+const DEFAULT_REUSE_WINDOW_MS = 2_000
 const READBACK_FAILED = 'The Nuvio write could not be verified by reading the profile back. Preview again to check whether it was saved.'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -221,6 +234,16 @@ async function pullProgress(profileIndex: number, rpc: NuvioWatchDestinationTran
     return { rows: byIdentity, complete }
 }
 
+function nuvioPullFailureMessage(error: unknown): string {
+    if (error instanceof Error && error.message.startsWith('The Nuvio profile could not be read')) return error.message
+    const status = (error as { status?: unknown } | null)?.status
+    const http = typeof status === 'number' && Number.isInteger(status) ? status
+        : Number(/HTTP (\d{3})/.exec(error instanceof Error ? error.message : '')?.[1] ?? 0)
+    return http > 0
+        ? `The Nuvio profile could not be read (HTTP ${http}); matches cannot be verified safely. Test the connection, then preview again.`
+        : 'The Nuvio profile could not be read; matches cannot be verified safely. Test the connection, then preview again.'
+}
+
 async function pullAll(profileIndex: number, rpc: NuvioWatchDestinationTransport['rpc'], signal: AbortSignal): Promise<NuvioPull> {
     const [history, progress] = await Promise.all([
         pullWatched(profileIndex, rpc, signal),
@@ -313,7 +336,13 @@ export function createNuvioWatchDestination(options: NuvioWatchDestinationOption
             const built = (async () => {
                 const transport = await options.open(signal)
                 signal.throwIfAborted()
-                return pullAll(transport.profileIndex, transport.rpc, signal)
+                try {
+                    return await pullAll(transport.profileIndex, transport.rpc, signal)
+                } catch (error) {
+                    signal.throwIfAborted()
+                    if (error instanceof Error && NUVIO_SCOPE_MATCH_MESSAGES.includes(error.message)) throw error
+                    throw new GlobalMatchFailure(nuvioPullFailureMessage(error))
+                }
             })()
             previewPull = built
             built.catch(() => {
@@ -322,6 +351,11 @@ export function createNuvioWatchDestination(options: NuvioWatchDestinationOption
         }
         return previewPull
     }
+
+    // Opt-in: the last pull of this run and when it finished. Cleared before any push and on begin.
+    let recentPull: { pull: NuvioPull; profileIndex: number; at: number } | null = null
+    const now = options.now ?? Date.now
+    const reuseWindowMs = options.reuseWindowMs ?? DEFAULT_REUSE_WINDOW_MS
 
     async function resolve(record: WatchStateRecord, signal: AbortSignal): Promise<WatchStateRecord[]> {
         signal.throwIfAborted()
@@ -340,7 +374,7 @@ export function createNuvioWatchDestination(options: NuvioWatchDestinationOption
             matches.push(await mergedRecord(scope, target, history?.row ?? null, progress?.row ?? null))
         }
         if (matches.length > 0) return matches
-        if (!pull.complete) throw new Error('The Nuvio profile could not be read completely, so matches cannot be verified safely. Try the preview again.')
+        if (!pull.complete) throw new GlobalMatchFailure('The Nuvio profile could not be read completely, so matches cannot be verified safely. Try the preview again.')
         return [await placeholderRecord(scope, targets[0], record)]
     }
 
@@ -357,7 +391,13 @@ export function createNuvioWatchDestination(options: NuvioWatchDestinationOption
 
         const transport = await options.open(signal)
         signal.throwIfAborted()
-        const pull = await pullAll(transport.profileIndex, transport.rpc, signal)
+        const candidate = recentPull
+        recentPull = null
+        const reusable = options.reuseRecentPull === true && candidate !== null && candidate.profileIndex === transport.profileIndex && now() - candidate.at <= reuseWindowMs
+        const pull = reusable ? candidate.pull : await pullAll(transport.profileIndex, transport.rpc, signal)
+        // A reused pull ran no new check just now, so its own finish time dates the checks.
+        const checkedAt = reusable ? candidate.at : now()
+        if (options.reuseRecentPull === true) recentPull = { pull, profileIndex: transport.profileIndex, at: reusable ? candidate.at : now() }
         const historyRow = pull.history.get(target.identity)?.row ?? null
         const progressRow = pull.progress.get(target.identity)?.row ?? null
         let freshRecord: WatchStateRecord
@@ -440,10 +480,12 @@ export function createNuvioWatchDestination(options: NuvioWatchDestinationOption
             return { status: 'unchanged', message: 'The destination already has the selected state. Nothing was written.', record: freshRecord }
         }
 
+        recentPull = null
         const contentType = target.type === 'movie' ? 'movie' : 'series'
         // Push the resume first: a completion dated at or after the resume makes the server
         // ignore the resume push, so the completion must land after the position.
         if (doProgress) {
+            assertFreshChecks(checkedAt, now())
             const entry = {
                 content_id: target.contentId,
                 content_type: contentType,
@@ -454,9 +496,14 @@ export function createNuvioWatchDestination(options: NuvioWatchDestinationOption
                 duration: durationMs,
                 last_watched: resumeTime,
             }
-            checkPushResult(await transport.rpc('sync_push_watch_progress', { p_profile_id: transport.profileIndex, p_entries: [entry] }, signal), 'sync_push_watch_progress')
+            checkPushResult(await transport.rpc('sync_push_watch_progress', { p_profile_id: transport.profileIndex, p_entries: [entry] }, signal, () => assertFreshChecks(checkedAt, now())), 'sync_push_watch_progress')
         }
         if (doWatched) {
+            try {
+                assertFreshChecks(checkedAt, now())
+            } catch (error) {
+                throw error instanceof StaleChecksError && doProgress ? new StaleChecksError(true) : error
+            }
             const item: Record<string, unknown> = {
                 content_id: target.contentId,
                 content_type: contentType,
@@ -467,7 +514,14 @@ export function createNuvioWatchDestination(options: NuvioWatchDestinationOption
                 item.season = target.season
                 item.episode = target.episode
             }
-            checkPushResult(await transport.rpc('sync_push_watched_items', { p_profile_id: transport.profileIndex, p_items: [item] }, signal), 'sync_push_watched_items')
+            const watchedFresh = () => {
+                try {
+                    assertFreshChecks(checkedAt, now())
+                } catch (error) {
+                    throw error instanceof StaleChecksError && doProgress ? new StaleChecksError(true) : error
+                }
+            }
+            checkPushResult(await transport.rpc('sync_push_watched_items', { p_profile_id: transport.profileIndex, p_items: [item] }, signal, watchedFresh), 'sync_push_watched_items')
         }
 
         const check = await pullAll(transport.profileIndex, transport.rpc, signal)
@@ -481,8 +535,14 @@ export function createNuvioWatchDestination(options: NuvioWatchDestinationOption
         if (wantsWatched && !(verified.watched === true && verifiedWatchedAt === completionTime)) throw new Error(READBACK_FAILED)
         if (wantsPosition && !((verified.positionMs as number) === patch.positionMs && verifiedLastWatched === resumeTime && verified.durationMs === durationMs)) throw new Error(READBACK_FAILED)
         if (autoWatchExpected && verified.watched !== true) throw new Error(READBACK_FAILED)
+        if (options.reuseRecentPull === true) recentPull = { pull: check, profileIndex: transport.profileIndex, at: now() }
         return { status: 'applied', message: 'Saved and verified by an exact readback.', record: verified }
     }
 
-    return { connectionId, label, subject, scope, capabilities, resolve, apply }
+    async function beginRun(signal: AbortSignal): Promise<void> {
+        recentPull = null
+        await options.beginRun?.(signal)
+    }
+
+    return { connectionId, label, subject, scope, capabilities, resolve, apply, beginRun }
 }

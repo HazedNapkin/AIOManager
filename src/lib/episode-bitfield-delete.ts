@@ -2,67 +2,66 @@
 // failure fails closed instead of escalating to an irreversible whole-show removal.
 import type { LibraryItem } from '../types/activity.ts'
 import type { MetaVideo } from './watched-episodes.ts'
-import { decodeWatchedBitfield, encodeWatchedBitfield } from './watched-bitfield.ts'
+import { decodeStremioVisibleIndices, encodeEmptyWatchedBitfield, encodeWatchedBitfield } from './watched-bitfield.ts'
 
 export type EpisodeDeletePlan =
     | { kind: 'rewrite'; rewritten: LibraryItem }
-    | { kind: 'remove-row' }
     | { kind: 'skip' }
-    | { kind: 'fail'; reason: 'no-videos' | 'no-bitfield' | 'anchor-mismatch' | 'episode-not-watched' | 'non-tt' }
+    | { kind: 'fail'; reason: 'no-videos' | 'no-bitfield' | 'anchor-mismatch' | 'non-tt' | 'unsafe-list' }
+
+type DeleteTarget = { uniqueItemId?: string; season: number | null; episode: number | null }
 
 export async function planEpisodeBitfieldDelete(args: {
     itemId: string
     row: LibraryItem | undefined
     videos: MetaVideo[] | null
-    target: { uniqueItemId?: string; season: number | null; episode: number | null }
+    target: DeleteTarget
+    safeList?: boolean
 }): Promise<EpisodeDeletePlan> {
-    const { itemId, row, videos, target } = args
-    // Non-tt ids (kitsu/mal/anidb) can never resolve a Cinemeta video list.
-    if (!itemId.startsWith('tt')) return { kind: 'fail', reason: 'non-tt' }
-    // Row absent remotely: nothing to delete remotely, the local purge handles the feed entry.
+    const { row, videos, target } = args
     if (!row) return { kind: 'skip' }
-
-    const decoded = await decodeWatchedBitfield(row.state?.watched)
-    // An empty bitfield is "no data", not "nothing watched" — destroying the row would lose real state.
-    if (!decoded || decoded.watchedIndices.length === 0) return { kind: 'fail', reason: 'no-bitfield' }
-
-    // Cinemeta-free exact match: a single watched episode whose anchor id equals the target
-    // is fully identified without a video list, so an unavailable meta cannot block the delete.
-    if (target.uniqueItemId && decoded.watchedIndices.length === 1 && decoded.videoId === target.uniqueItemId) {
-        return { kind: 'remove-row' }
-    }
-
-    if (videos == null) return { kind: 'fail', reason: 'no-videos' }
-
-    // The anchor only has to EXIST in the video list: stremio-core never guarantees it sits
-    // at the highest set bit (its own writer falls back to last_index_of(true).unwrap_or(0)),
-    // so requiring max-bit equality misclassified valid states as mismatches. Ordering
-    // misalignment still fails closed below, when a set bit resolves to no real video.
-    if (!videos.some(v => v.id === decoded.videoId)) return { kind: 'fail', reason: 'anchor-mismatch' }
-    if (decoded.watchedIndices.some(i => !videos[i])) return { kind: 'fail', reason: 'anchor-mismatch' }
-
-    const targetIdx = decoded.watchedIndices.find(i => {
-        const v = videos[i]
-        if (!v) return false
-        return (target.uniqueItemId && v.id === target.uniqueItemId) || (v.season === target.season && v.episode === target.episode)
-    })
-    if (targetIdx === undefined) return { kind: 'fail', reason: 'episode-not-watched' }
-
-    const remaining = decoded.watchedIndices.filter(i => i !== targetIdx)
-    if (remaining.length === 0) return { kind: 'remove-row' }
-
-    const anchor = videos[remaining[remaining.length - 1]]
-    const watched = await encodeWatchedBitfield(remaining, videos)
-    const rewritten: LibraryItem = {
+    if (!args.safeList || !videos) return { kind: 'fail', reason: 'unsafe-list' }
+    const matches = videos.filter(v => target.uniqueItemId
+        ? v.id === target.uniqueItemId
+        : target.season != null && target.episode != null && v.season === target.season && v.episode === target.episode)
+    if (matches.length !== 1) return { kind: 'fail', reason: 'unsafe-list' }
+    const watched = row.state?.watched
+    if (!watched) return { kind: 'fail', reason: 'no-bitfield' }
+    const anchorId = watched.split(':').slice(0, -2).join(':')
+    if (!videos.some(v => v.id === anchorId)) return { kind: 'fail', reason: 'anchor-mismatch' }
+    const before = await decodeStremioVisibleIndices(watched, videos)
+    if (!before) return { kind: 'fail', reason: 'no-bitfield' }
+    const ids = new Set(before.map(i => videos[i].id))
+    const resumeId = row.state?.video_id
+    const hasResumeId = !!resumeId && resumeId !== row._id
+    const coordinatesMatch = matches[0].season != null && matches[0].episode != null && row.state?.season === matches[0].season && row.state?.episode === matches[0].episode
+    if (!hasResumeId && coordinatesMatch && videos.filter(v => v.season === matches[0].season && v.episode === matches[0].episode).length !== 1) return { kind: 'fail', reason: 'unsafe-list' }
+    const resumeIsTarget = hasResumeId ? resumeId === matches[0].id : coordinatesMatch
+    if (!ids.delete(matches[0].id)) return resumeIsTarget && (row.state?.timeOffset ?? 0) > 0 ? { kind: 'fail', reason: 'no-bitfield' } : { kind: 'skip' }
+    const remaining = videos.flatMap((v, i) => ids.has(v.id) ? [i] : [])
+    const encoded = remaining.length ? await encodeWatchedBitfield(remaining, videos) : await encodeEmptyWatchedBitfield(anchorId)
+    const after = await decodeStremioVisibleIndices(encoded, videos)
+    if (!after || after.length !== ids.size || after.some(i => !ids.has(videos[i].id))) return { kind: 'fail', reason: 'anchor-mismatch' }
+    const anchor = remaining.length ? videos[remaining[remaining.length - 1]] : undefined
+    return { kind: 'rewrite', rewritten: {
         ...row,
-        state: {
-            ...row.state,
-            watched,
-            video_id: anchor.id,
-            season: anchor.season ?? undefined,
-            episode: anchor.episode ?? undefined,
-            timesWatched: remaining.length,
-        },
+        state: { ...row.state, watched: encoded, ...(resumeIsTarget ? { video_id: anchor?.id ?? '', season: anchor?.season ?? 0, episode: anchor?.episode ?? 0, timeOffset: 0 } : {}) },
+    } }
+}
+
+export async function verifyEpisodeDeleteReadback(
+    itemId: string,
+    expected: LibraryItem | null,
+    read: () => Promise<LibraryItem[]>,
+): Promise<LibraryItem | null> {
+    const rows = await read()
+    if (rows.length !== 1 || rows[0]._id !== itemId) throw new Error('The deletion could not be verified')
+    const saved = rows[0]
+    if (expected === null) {
+        if (saved.removed !== true) throw new Error('The deletion could not be verified')
+        return null
     }
-    return { kind: 'rewrite', rewritten }
+    const fields = ['watched', 'video_id', 'season', 'episode', 'timeOffset', 'timesWatched'] as const
+    if (saved.removed === true || saved.type !== expected.type || fields.some(field => saved.state?.[field] !== expected.state?.[field])) throw new Error('The deletion could not be verified')
+    return saved
 }

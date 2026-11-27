@@ -1,3 +1,4 @@
+import { getHostnameIdentifier } from '@/lib/addon-identifier'
 import { triggerSync } from '@/lib/sync-trigger'
 import type { SavedAddonManifestChangeSummary } from '@/types/saved-addon'
 import { checkAddonUpdates } from '@/api/addons'
@@ -12,6 +13,7 @@ import { AccountSwitcher } from '@/components/common/AccountSwitcher'
 import { AccountAvatar } from '@/components/accounts/AccountAvatar'
 import { useAccountStore, getAccountEmail, getStremioAuthKey, hasPlatformConnection } from '@/store/accountStore'
 import { pushAddonsToPlatform } from '@/lib/account-compat'
+import { buildSavedAddonIndex } from '@/lib/saved-addon-index'
 import type { AddonDescriptor } from '@/types/addon'
 import { useAddonStore } from '@/store/addonStore'
 import { useAuthStore } from '@/store/authStore'
@@ -24,11 +26,15 @@ import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense } fr
 import { Input } from '@/components/ui/input'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { AddonCard } from './AddonCard'
+import { ResurrectedNotice } from './ResurrectedNotice'
 import { useProfileOperations } from './useProfileOperations'
 import { useAddonFlagOperations } from './useAddonFlagOperations'
 import { useAddonHeavyOperations } from './useAddonHeavyOperations'
 import { StaggerContainer, StaggerItem } from '@/components/ui/stagger'
 import { AccountPickerDialog } from '../accounts/AccountPickerDialog'
+import { DeployToAllConfirm } from '@/components/addons/DeployToAllConfirm'
+import { createDeployToAllGate, deployToAllTargets, visibleDeployRequest, type DeployRequest } from '@/lib/deploy-to-all'
+import type { Account } from '@/types/account'
 import { AddonReorderDialog } from './AddonReorderDialog'
 import { InstallSavedAddonDialog } from './InstallSavedAddonDialog'
 import { BulkSaveDialog } from './BulkSaveDialog'
@@ -38,7 +44,10 @@ const FailoverManager = React.lazy(() =>
   import('@/components/accounts/FailoverManager').then((m) => ({ default: m.FailoverManager }))
 )
 type FailoverView = import('@/components/accounts/FailoverManager').FailoverView
-import { ConnectionManager } from '@/components/providers/ConnectionManager'
+const ConnectionManager = React.lazy(() =>
+  import('@/components/providers/ConnectionManager').then((m) => ({ default: m.ConnectionManager }))
+)
+const preloadConnectionManager = () => { void import('@/components/providers/ConnectionManager') }
 
 import { EmptyState } from '@/components/common/EmptyState'
 import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
@@ -211,7 +220,7 @@ export function AddonList({ accountId }: AddonListProps) {
     })
   }
 
-  const toggleAddonSelection = (addonUrl: string) => {
+  const toggleAddonSelection = useCallback((addonUrl: string) => {
     setSelectedAddonUrls((prev) => {
       const newSet = new Set(prev)
       if (newSet.has(addonUrl)) {
@@ -221,7 +230,12 @@ export function AddonList({ accountId }: AddonListProps) {
       }
       return newSet
     })
-  }
+  }, [])
+
+  const handleAddonLongPress = useCallback((id: string) => {
+    setIsSelectionMode(true)
+    toggleAddonSelection(id)
+  }, [toggleAddonSelection])
 
   const toggleSelectionMode = () => {
     setIsSelectionMode(!isSelectionMode)
@@ -233,12 +247,14 @@ export function AddonList({ accountId }: AddonListProps) {
 
   // Sync first, then reconcile Autopilot so a fresh Stremio pull cannot
   // re-enable backup addons after the server says a different URL is active.
+  // lastSync is read via getState() so background syncs of the open account do not re-run this effect.
   useEffect(() => {
     if (!accountId || !encryptionKey) return
 
     let cancelled = false
     const reconcile = async () => {
-      const lastSync = account?.lastSync ? new Date(account.lastSync).getTime() : 0
+      const lastSyncValue = useAccountStore.getState().accounts.find(acc => acc.id === accountId)?.lastSync
+      const lastSync = lastSyncValue ? new Date(lastSyncValue).getTime() : 0
       const isStale = Date.now() - lastSync > 2 * 60 * 1000
       if (isStale) {
         await syncAccount(accountId, false)
@@ -255,7 +271,7 @@ export function AddonList({ accountId }: AddonListProps) {
     return () => {
       cancelled = true
     }
-  }, [accountId, syncAccount, encryptionKey, account?.lastSync, pullServerState])
+  }, [accountId, syncAccount, encryptionKey, pullServerState])
 
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [showClearAllConfirm, setShowClearAllConfirm] = useState(false)
@@ -301,7 +317,7 @@ export function AddonList({ accountId }: AddonListProps) {
       setIsSelectionMode(false)
       setSelectedAddonUrls(new Set())
       setShowDeleteConfirm(false)
-      await syncAccount(accountId, true)
+      await syncAccount(accountId, true, 'user')
     } catch (e) {
       const msg = (e as Error)?.message || ''
       if (msg.includes('Anti-wipe guard')) {
@@ -346,6 +362,8 @@ export function AddonList({ accountId }: AddonListProps) {
   const latestVersions = useAddonStore((state) => state.latestVersions)
   const manifestChangeHints = useAddonStore((state) => state.manifestChangeHints)
   const library = useAddonStore(useShallow((state) => state.library))
+  const accountAuthKey = useMemo(() => (account ? getStremioAuthKey(account) : ''), [account])
+  const isSavedAddon = useMemo(() => buildSavedAddonIndex(Object.values(library)), [library])
   const installedKeys = useMemo(() => {
     const keys = new Set<string>()
     for (const saved of Object.values(library)) {
@@ -394,7 +412,7 @@ export function AddonList({ accountId }: AddonListProps) {
     const handleKeyDown = (e: KeyboardEvent) => {
       const el = document.activeElement as HTMLElement
       const isInput = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
-      if (e.key === 'Escape' && isSelectionMode) {
+      if (e.key === 'Escape' && isSelectionMode && !e.defaultPrevented) {
         setIsSelectionMode(false)
         setSelectedAddonUrls(new Set())
       }
@@ -433,14 +451,14 @@ export function AddonList({ accountId }: AddonListProps) {
     for (const conn of account.connections || []) {
         if (!conn.enabled) continue
         if (conn.platform === 'nuvio' && !platforms.includes('Nuvio')) platforms.push('Nuvio')
-        else if (conn.platform === 'realstream' && !platforms.includes('RealStream')) platforms.push('RealStream')
         else if ((conn.connectionType === 'hydra-outbound' || conn.platform === 'hydra') && !platforms.includes('Hydra')) platforms.push('Hydra')
     }
     const platformText = platforms.length > 0 ? platforms.join(', ') : 'Stremio'
 
     setRefreshProgress({ status: 'running', current: 0, total: 3, label: 'Syncing addon list', detail: `Pulling from ${platformText}...` })
     try {
-      await syncAccount(accountId, true)
+      // Refresh is a force-read plus the same user push as Sync: additive merge, nothing removed by the read.
+      await syncAccount(accountId, true, 'user')
       setRefreshProgress({ status: 'running', current: 1, total: 3, label: 'Syncing server state', detail: 'Checking failover rules and connection health...' })
 
       await pullServerState()
@@ -517,6 +535,17 @@ export function AddonList({ accountId }: AddonListProps) {
 
   const searchInputRef = useRef<HTMLInputElement>(null)
 
+  const updateAddonRef = useRef(handleUpdateAddon)
+  updateAddonRef.current = handleUpdateAddon
+  const stableUpdateAddon = useCallback(
+    (accId: string, transportUrl: string) => updateAddonRef.current(accId, transportUrl),
+    []
+  )
+  const handleRemoveAddon = useCallback(
+    (accId: string, transportUrl: string, index?: number) => removeAddonByIndex(accId, index ?? 0, transportUrl),
+    [removeAddonByIndex]
+  )
+
   const {
     handleCreateRule,
     handleUpdateAll,
@@ -524,13 +553,31 @@ export function AddonList({ accountId }: AddonListProps) {
     handleReinstallAll,
     handleBulkCloneToAccounts,
     handleBulkDeployToAll,
-  } = useAddonHeavyOperations({ accountId, account, addons, accounts, updatesAvailable, selectedAddonUrls, setSearchParams, setUpdatingAll, setRefreshProgress, setIsSelectionMode, setSelectedAddonUrls, setIsBulkActionLoading, setShowBulkAccountPicker })
+  } = useAddonHeavyOperations({ accountId, account, addons, updatesAvailable, selectedAddonUrls, setSearchParams, setUpdatingAll, setRefreshProgress, setIsSelectionMode, setSelectedAddonUrls, setIsBulkActionLoading, setShowBulkAccountPicker })
 
   const isPrivacyModeEnabled = useUIStore((state) => state.isPrivacyModeEnabled)
   const privacyLevelNames = useUIStore((state) => state.privacyLevelNames)
   const selectedAddons = useMemo(() => {
     return addons.filter((_, index) => selectedAddonUrls.has(`${addons[index].transportUrl}::${index}`))
   }, [addons, selectedAddonUrls])
+  const [bulkDeployRequest, setBulkDeployRequest] = useState<DeployRequest<Account, { urls: string[]; label: string }> | null>(null)
+  const shownBulkDeploy = visibleDeployRequest(bulkDeployRequest, accountId)
+  const [bulkDeployGate] = useState(() => createDeployToAllGate<Account, { urls: string[]; label: string }>())
+  useEffect(() => () => {
+    bulkDeployGate.cancel()
+    setBulkDeployRequest(null)
+  }, [accountId, bulkDeployGate])
+  const openBulkDeployToAll = () => {
+    if (selectedAddons.length === 0) return
+    const targets = deployToAllTargets(accounts, accountId)
+    if (targets.length === 0) {
+      toast({ title: 'No other accounts', description: 'You need at least one other account to deploy to.' })
+      return
+    }
+    const only = selectedAddons.length === 1 ? selectedAddons[0] : null
+    const label = only ? (only.metadata?.customName || only.manifest.name || getHostnameIdentifier(only.transportUrl)) : `${selectedAddons.length} addons`
+    setBulkDeployRequest(bulkDeployGate.request(accountId, targets, { urls: selectedAddons.map(addon => addon.transportUrl), label }))
+  }
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -578,6 +625,7 @@ export function AddonList({ accountId }: AddonListProps) {
             variant="ghost"
             size="icon"
             onClick={() => navigate('/')}
+            aria-label="Back to accounts"
             className="mt-0.5 h-9 w-9 shrink-0 rounded-xl border border-border/40 bg-card text-muted-foreground shadow-sm hover:bg-muted/50 hover:text-foreground"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -706,12 +754,13 @@ export function AddonList({ accountId }: AddonListProps) {
           <TabsTrigger value="changelog">
             Changelog
           </TabsTrigger>
-          <TabsTrigger value="connections">
+          <TabsTrigger value="connections" onPointerEnter={preloadConnectionManager} onFocus={preloadConnectionManager}>
             Connections
           </TabsTrigger>
         </TabsList>
 
         <TabsContent value="addons" animated={false} className="space-y-4">
+          <ResurrectedNotice accountId={accountId} />
           <ToolbarShell contentClassName="gap-2 sm:gap-3">
             {/* Search + view toggle - grouped so they never wrap apart */}
             <div className="grid w-full grid-cols-[1fr_auto] items-center gap-2 sm:flex sm:w-auto sm:flex-none">
@@ -967,16 +1016,16 @@ export function AddonList({ accountId }: AddonListProps) {
                       index={originalIndex}
                       addon={addon}
                       accountId={accountId}
-                      accountAuthKey={account ? getStremioAuthKey(account) : ''}
-                      onRemove={async () => { await removeAddonByIndex(accountId, originalIndex) }}
-                      onUpdate={handleUpdateAddon}
+                      accountAuthKey={accountAuthKey}
+                      onRemove={handleRemoveAddon}
+                      onUpdate={stableUpdateAddon}
                       latestVersion={getLatestAddonVersion(latestVersions, addon)}
                       manifestChange={manifestChangeHints[addon.manifest.id]}
                       isOnline={healthStatus[addon.manifest.id]?.isOnline}
                       healthError={healthStatus[addon.manifest.id]?.error}
                       isSelectionMode={isSelectionMode}
                       onToggleSelect={toggleAddonSelection}
-                      onLongPress={(id) => { setIsSelectionMode(true); toggleAddonSelection(id) }}
+                      onLongPress={handleAddonLongPress}
                       selectionId={`${addon.transportUrl}::${originalIndex}`}
                       isSelected={selectedAddonUrls.has(`${addon.transportUrl}::${originalIndex}`)}
                       failoverPrimaryName={linkedRule && primaryAddon ? (primaryAddon.metadata?.customName || primaryAddon.manifest.name) : undefined}
@@ -984,6 +1033,7 @@ export function AddonList({ accountId }: AddonListProps) {
                       isPrimary={!!primaryRule}
                       isPrimaryPaused={primaryRule ? !primaryRule.isActive : undefined}
                       isInstalled={installedKeys.has(`${addon.manifest.id}::${addon.transportUrl}`)}
+                      isSaved={isSavedAddon(addon)}
                       compact={effectiveAddonListView === 'list'}
                     />
                   </StaggerItem>
@@ -1023,15 +1073,29 @@ export function AddonList({ accountId }: AddonListProps) {
 
         <TabsContent value="connections">
           <div className="space-y-4">
+            <Suspense fallback={null}>
             <ConnectionManager
               accountId={accountId}
               account={account ?? undefined}
               connections={account?.connections}
+              onShowInstalledAddons={() => handleTabChange('addons')}
             />
+            </Suspense>
 
           </div>
         </TabsContent>
       </Tabs>
+
+      <DeployToAllConfirm
+        addonLabel={shownBulkDeploy?.payload.label ?? ''}
+        targets={shownBulkDeploy?.targets ?? null}
+        onCancel={() => { bulkDeployGate.cancel(); setBulkDeployRequest(null) }}
+        onConfirm={() => {
+          setBulkDeployRequest(null)
+          const request = bulkDeployGate.take(accountId)
+          if (request) void handleBulkDeployToAll(request.targets.map(t => t.id), request.payload.urls, request.payload.label)
+        }}
+      />
 
       <AddonReorderDialog
         accountId={accountId}
@@ -1086,10 +1150,10 @@ export function AddonList({ accountId }: AddonListProps) {
       <ConfirmationDialog
         open={showDeleteConfirm}
         onOpenChange={setShowDeleteConfirm}
-        title={`Delete ${selectedAddonUrls.size} Addons?`}
+        title={`Delete ${selectedAddonUrls.size} Addon${selectedAddonUrls.size !== 1 ? 's' : ''}?`}
         description={
           <>
-            Are you sure you want to delete {selectedAddonUrls.size} selected addons? This action cannot be undone.
+            Are you sure you want to delete {selectedAddonUrls.size} selected addon{selectedAddonUrls.size !== 1 ? 's' : ''}? This action cannot be undone.
             {protectedInSelection > 0 && (
               <p className="mt-2 p-2 bg-destructive/10 text-destructive text-xs rounded border border-destructive/20 font-medium">
                 Note: This includes {protectedInSelection} protected addon{protectedInSelection !== 1 ? 's' : ''}.
@@ -1151,7 +1215,7 @@ export function AddonList({ accountId }: AddonListProps) {
           {
             label: 'Deploy to All',
             icon: <Download className="h-3.5 w-3.5" />,
-            onClick: handleBulkDeployToAll,
+            onClick: openBulkDeployToAll,
             disabled: isBulkActionLoading,
             tooltip: 'Deploy to all accounts',
           },

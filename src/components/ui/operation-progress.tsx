@@ -29,8 +29,9 @@ export function OperationProgress({
 
     const percent = total > 0 ? Math.max(0, Math.min(100, Math.round((current / total) * 100))) : 0
     const isRunning = status === 'running' || status === 'cancelling'
+    const hasTotal = total > 0
     const defaultLabel = isRunning
-        ? `${current} of ${total}`
+        ? hasTotal ? `${current} of ${total}` : current > 0 ? `${current} processed` : 'Working...'
         : status === 'complete'
             ? 'Complete'
             : status === 'error'
@@ -39,16 +40,11 @@ export function OperationProgress({
 
     const inner = (
         <div className="flex items-center gap-3">
-            <div data-theme-part="badge" className={cn(
-                'flex h-8 w-8 shrink-0 items-center justify-center rounded-xl',
-                status === 'error' ? 'bg-destructive/10' : 'bg-primary/10',
-            )}>
-                {isRunning
-                    ? <RefreshCw className="h-4 w-4 text-primary animate-spin" />
-                    : status === 'error'
-                        ? <AlertCircle className="h-4 w-4 text-destructive" />
-                        : <XCircle className="h-4 w-4 text-muted-foreground" />}
-            </div>
+            {isRunning
+                ? <RefreshCw className="h-5 w-5 shrink-0 text-primary animate-spin motion-reduce:animate-none" />
+                : status === 'error'
+                    ? <AlertCircle className="h-5 w-5 shrink-0 text-destructive" />
+                    : <XCircle className="h-5 w-5 shrink-0 text-muted-foreground" />}
             <div className="min-w-0 flex-1">
                 <div className="text-sm font-semibold">
                     {label ?? defaultLabel}
@@ -57,7 +53,7 @@ export function OperationProgress({
                     <div className="truncate text-xs text-muted-foreground">{detail}</div>
                 )}
             </div>
-            {showPercent && total > 0 && (
+            {showPercent && hasTotal && (
                 <span className="shrink-0 text-sm font-bold tabular-nums text-primary">
                     {percent}%
                 </span>
@@ -65,10 +61,11 @@ export function OperationProgress({
         </div>
     )
 
-    const bar = total > 0
-        ? <Progress value={percent} shimmer={isRunning} className="h-1.5" />
+    const barLabel = label || defaultLabel
+    const bar = hasTotal
+        ? <Progress value={percent} shimmer={isRunning} aria-label={barLabel} className="h-1.5" />
         : isRunning
-            ? <Progress value={100} shimmer className="h-1.5" />
+            ? <Progress indeterminate aria-label={barLabel} className="h-1.5" />
             : null
 
     if (variant === 'bare') {

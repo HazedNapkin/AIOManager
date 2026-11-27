@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState, useCallback, useRef } from 'react'
+import { Suspense, useEffect, useMemo, useState, useCallback, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
+import { Link } from 'react-router-dom'
 import { ChevronLeft, ChevronRight, RefreshCw, AlertCircle, Sparkles, ArrowRight, Dice3, Info, Search, Bookmark, LayoutGrid, Upload } from 'lucide-react'
 
 import { ToolbarShell } from '@/components/ui/toolbar-shell'
-import { Input } from '@/components/ui/input'
 import { ContentRail, ContentRailCard, ContentRailSkeleton } from '@/components/ui/content-rail'
 import { AccountAvatar } from '@/components/accounts/AccountAvatar'
 import { Button } from '@/components/ui/button'
@@ -18,7 +18,8 @@ import { cn, maskNameLevel, formatStaleAgo, loadImdbTmdbCache, saveImdbTmdbCache
 import { Tooltip } from '@/components/ui/tooltip'
 import { OperationProgress } from '@/components/ui/operation-progress'
 import { useUIStore } from '@/store/uiStore'
-import { ActivityDetailModal, type DetailItem } from '@/components/activity/ActivityDetailModal'
+import type { DetailItem } from '@/components/activity/ActivityDetailModal'
+import { lazyChunk } from '@/lib/lazy-chunk'
 import { buildTasteProfile, computeHouseholdPopularity, type TasteProfile } from '@/lib/taste-profile'
 import { useExternalRatings } from '@/lib/external-ratings-store'
 import { useRailSize } from '@/lib/discovery-prefs-store'
@@ -39,12 +40,17 @@ import { getWatchlist, type WatchlistItem } from '@/lib/watchlist'
 import { bucketize, bucketsToPmdbRails, itemIdFromCanonical, type BucketItem } from '@/lib/rail-buckets'
 import type { ActivityItem } from '@/types/activity'
 import type { Account } from '@/types/account'
+import { useDropStaleDetailParam } from '@/hooks/useDropStaleDetailParam'
+
+const ActivityDetailModal = lazyChunk(() => import('@/components/activity/ActivityDetailModal').then(m => ({ default: m.ActivityDetailModal })))
 
 const HOUSEHOLD_RAIL_MAX = 12
 
 export interface ForYouPageProps {
     onAccountClick?: (accountId: string) => void
     onItemClick?: (item: { itemId: string; type: string; name: string }) => void
+    /** False while hidden under the account page: no pending pick may open a sheet, and the URL belongs to that page. */
+    active?: boolean
 }
 
 // ─── Hero ──────────────────────────────────────────────────────────────────
@@ -243,7 +249,7 @@ function ForYouHero({ item, loading, onMoreInfo, onSurpriseMe, surpriseSpinning 
     )
 }
 
-export function ForYouPage({ onAccountClick }: ForYouPageProps) {
+export function ForYouPage({ onAccountClick, active = true }: ForYouPageProps) {
     useDocumentTitle('For You')
 
     const RAIL_MAX = useRailSize()
@@ -251,7 +257,7 @@ export function ForYouPage({ onAccountClick }: ForYouPageProps) {
     const isPrivacyModeEnabled = useUIStore(s => s.isPrivacyModeEnabled)
     const privacyLevelNames = useUIStore(s => s.privacyLevelNames)
     const namePrivacy = isPrivacyModeEnabled ? privacyLevelNames : 0
-    const { history: watchHistory, loading: historyLoading } = useWatchHistory()
+    const { history: watchHistory, loading: historyLoading } = useWatchHistory(undefined, true, { sessions: false })
     const discoveryPrefs = useDiscoveryPrefs(HOUSEHOLD_CONTEXT)
     const householdSettings = useHouseholdSettings()
     const [catalogOpen, setCatalogOpen] = useState(false)
@@ -594,6 +600,9 @@ export function ForYouPage({ onAccountClick }: ForYouPageProps) {
 
     const [searchOpen, setSearchOpen] = useState(false)
     const [detailItem, setDetailItem] = useState<DetailItem | null>(null)
+    const [detailModalSeen, setDetailModalSeen] = useState(false)
+    useEffect(() => { if (detailItem) setDetailModalSeen(true) }, [detailItem])
+    useDropStaleDetailParam(detailItem !== null, active)
     const [pmdbDialogOpen, setPmdbDialogOpen] = useState(false)
     const [hasPmdbKey, setHasPmdbKey] = useState(false)
     const [pmdbLastPublished, setPmdbLastPublished] = useState<number | null>(null)
@@ -625,6 +634,12 @@ export function ForYouPage({ onAccountClick }: ForYouPageProps) {
     // ── Surprise Me ────────────────────────────────────────────────────────
     const [surpriseSpinning, setSurpriseSpinning] = useState(false)
     const surpriseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+    useEffect(() => {
+        if (active) return
+        if (surpriseTimerRef.current) clearTimeout(surpriseTimerRef.current)
+        surpriseTimerRef.current = null
+        setSurpriseSpinning(false)
+    }, [active])
     useEffect(() => () => { if (surpriseTimerRef.current) clearTimeout(surpriseTimerRef.current) }, [])
     const handleSurpriseMe = useCallback(() => {
         const pool = recsResult?.rails
@@ -700,15 +715,16 @@ export function ForYouPage({ onAccountClick }: ForYouPageProps) {
         </>}>
 
             <ToolbarShell contentClassName="gap-2 sm:gap-3">
-                <div className="relative w-full sm:w-80 shrink-0 min-w-0">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-                    <Input
-                        placeholder="Search movies, series, anime, people…"
-                        value=""
-                        onClick={(e) => { setSearchOpen(true); e.currentTarget.blur() }}
-                        readOnly
-                        className="pl-9 h-8 text-xs bg-muted/30 border border-border/40 cursor-pointer hover:bg-muted/40 transition-colors w-full"
-                    />
+                <div className="w-full sm:w-80 shrink-0 min-w-0">
+                    <button
+                        type="button"
+                        aria-haspopup="dialog"
+                        onClick={() => setSearchOpen(true)}
+                        className="flex h-11 sm:h-8 w-full cursor-pointer items-center gap-2 rounded-md border border-border/40 bg-muted/30 pl-3 pr-3 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                        <Search className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">Search movies, series, anime, people…</span>
+                    </button>
                 </div>
                 <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center sm:ml-auto sm:gap-2">
                     <Button
@@ -922,9 +938,9 @@ export function ForYouPage({ onAccountClick }: ForYouPageProps) {
                                             <p className="mt-1 text-sm text-muted-foreground">
                                                 Start watching content on your connected accounts to unlock personalized recommendations.
                                             </p>
-                                            <a href="/addons" className="mt-3 inline-flex items-center gap-1.5 text-xs font-semibold text-primary hover:underline">
+                                            <Link to="/saved-addons#discover" className="mt-3 inline-flex items-center gap-1.5 text-xs font-semibold text-primary hover:underline">
                                                 Browse addons to get started
-                                            </a>
+                                            </Link>
                                         </div>
                                     )
                                 }
@@ -1045,11 +1061,15 @@ export function ForYouPage({ onAccountClick }: ForYouPageProps) {
                 }}
             />
 
+            {detailModalSeen && (
+            <Suspense fallback={null}>
             <ActivityDetailModal
                 open={detailItem !== null}
-                onOpenChange={(open) => { if (!open) { setDetailItem(null); refreshWatchlist() } }}
+                onOpenChange={(open: boolean) => { if (!open) { setDetailItem(null); refreshWatchlist() } }}
                 item={detailItem}
             />
+            </Suspense>
+            )}
         </WorkspaceTabs>
     )
 }

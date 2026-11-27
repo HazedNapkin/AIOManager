@@ -1,6 +1,8 @@
 import type { MigrationProgress, WatchStateRecord, WatchStateSnapshot, WatchStateSource } from './types.ts'
 import { canonicalWatchIdentity, sourceTime, watchFingerprint } from './records.ts'
-import { decodeWatchedBitfield } from '../watched-bitfield.ts'
+import { decodeWatchedBitfield, decodeStremioVisibleIndices } from '../watched-bitfield.ts'
+import { episodeDateKey, exactEpisodeDates, type WatchEventDateLike } from './event-dates.ts'
+import { isLiveLibraryRow } from '../stremio-liveness.ts'
 
 export interface StremioSeriesVideo {
     id: string
@@ -15,7 +17,15 @@ export interface StremioWatchSourceOptions {
     scope: string
     open(signal: AbortSignal): Promise<{ request: (body: Record<string, unknown>, signal: AbortSignal) => Promise<unknown> }>
     seriesVideos?(id: string): Promise<StremioSeriesVideo[] | null>
+    readSeriesVideos?(id: string, type: string, signal?: AbortSignal): Promise<StremioSeriesVideo[] | null>
+    safeBitfieldVideos?(id: string, type: string, signal?: AbortSignal): Promise<{ videos: StremioSeriesVideo[]; fetchedAt: number; source: string } | null>
+    /** AIOManager's own watch-event log for this login; supplies exact per-episode dates Stremio does not store. */
+    watchEvents?(): readonly WatchEventDateLike[]
+    /** True when the user deleted this item from AIOManager Activity and the row was not watched again since. */
+    isDeletedItem?(itemId: string, rowMtimeMs: number): boolean
 }
+
+const EVENT_CLOCK_TOLERANCE_MS = 5 * 60_000
 
 const PROVIDER_ITEM_ID = /^(?:tt\d{5,}|tmdb:\d+)$/
 const MAX_LIBRARY_ITEMS = 10_000
@@ -57,10 +67,15 @@ interface LibraryItem {
     state: Record<string, unknown>
 }
 
-function parseLibraryItem(entry: unknown): LibraryItem {
-    if (!isRecord(entry)) throw new Error('Stremio returned a malformed library item; refusing to guess.')
+export function skippedNoIdRowsNote(count: number): string {
+    return count === 1 ? '1 library entry without an id was skipped.' : `${count} library entries without an id were skipped.`
+}
+
+/** Null means the row has no usable id (junk other tools can leave behind): it can never be matched or imported, so callers skip it. */
+function parseLibraryItem(entry: unknown): LibraryItem | null {
+    if (!isRecord(entry)) return null
     const id = entry._id
-    if (typeof id !== 'string' || !id) throw new Error('Stremio returned a malformed library item; refusing to guess.')
+    if (typeof id !== 'string' || !id) return null
     return {
         raw: entry,
         id,
@@ -122,6 +137,7 @@ async function movieRecords(scope: string, item: LibraryItem): Promise<WatchStat
         playedAt: lastWatchedAt,
         fingerprint: await itemFingerprint(scope, item.raw),
     }
+    if (lastWatchedAt !== null) record.dateConfidence = 'exact'
     if (offset !== null) record.positionMs = offset
     const durationMs = positiveDuration(item.state.duration)
     if (durationMs !== null) record.durationMs = Math.round(durationMs)
@@ -130,23 +146,24 @@ async function movieRecords(scope: string, item: LibraryItem): Promise<WatchStat
     return [record]
 }
 
-function resumeVideoVerified(itemId: string, season: number, episode: number, videoId: string | null, videos: StremioSeriesVideo[] | null): boolean {
+function verifiedResumeVideoId(itemId: string, season: number, episode: number, videoId: string | null, videos: StremioSeriesVideo[] | null): string | null {
     if (videos) {
-        const match = videos.find(video => video.season === season && video.episode === episode)
-        return !!match && (!videoId || match.id === videoId)
+        const matches = videos.filter(video => video.season === season && video.episode === episode)
+        return matches.length === 1 && (!videoId || matches[0].id === videoId) ? matches[0].id : null
     }
-    return videoId === `${itemId}:${season}:${episode}`
+    return videoId === `${itemId}:${season}:${episode}` ? videoId : null
 }
 
 interface EpisodeAccumulator {
     season?: number
     episode?: number
     watched: boolean
+    videoId?: string
     positionMs?: number
     durationMs?: number
 }
 
-async function seriesRecords(scope: string, item: LibraryItem, videos: StremioSeriesVideo[] | null): Promise<WatchStateRecord[]> {
+async function seriesRecords(scope: string, item: LibraryItem, videos: StremioSeriesVideo[] | null, dates: ReadonlyMap<string, number> | null): Promise<WatchStateRecord[]> {
     const episodes = new Map<string, EpisodeAccumulator>()
     const surfaced = new Map<string, WatchStateRecord>()
     const surface = async (notes: string[]) => {
@@ -162,26 +179,39 @@ async function seriesRecords(scope: string, item: LibraryItem, videos: StremioSe
     let decodedBits = 0
     if (typeof state.watched === 'string' && state.watched !== '') {
         const decoded = await decodeWatchedBitfield(state.watched)
-        if (!decoded) {
+        if (!decoded || (await decodeStremioVisibleIndices(state.watched, [])) === null) {
             await surface(['The watched-episode data for this series could not be decoded, so it is listed as unmatched.'])
-        } else if (decoded.watchedIndices.length > 0) {
+        } else {
             decodedBits = decoded.watchedIndices.length
             if (!videos) {
                 await surface(['Episode order for this series could not be verified, so its watched episodes are listed as unmatched.'])
             } else {
-                const anchor = videos[Math.max(...decoded.watchedIndices)]
-                if (!anchor || decoded.videoId !== anchor.id) {
+                const indices = await decodeStremioVisibleIndices(state.watched, videos)
+                if (indices === null) {
                     await surface(['The watched-episode alignment for this series could not be verified, so it is listed as unmatched.'])
                 } else {
+                    if (decoded.watchedIndices.length > indices.length) {
+                        const anchorMissing = !videos.some(video => video.id === decoded.videoId)
+                        await surface([anchorMissing
+                            ? 'The stored watched-episode anchor is missing from the episode list, so its watched episodes are listed as unmatched.'
+                            : 'Some watched episodes fall outside the current episode list, so they are listed as unmatched.'])
+                    }
+                    decodedBits = Math.max(decodedBits, indices.length)
                     let unmappedBits = 0
-                    for (const index of decoded.watchedIndices) {
+                    const counts = new Map<string, number>()
+                    for (const video of videos) {
+                        const key = `${video.season}:${video.episode}`
+                        counts.set(key, (counts.get(key) || 0) + 1)
+                    }
+                    for (const index of indices) {
                         const video = videos[index]
                         const identity = video ? canonicalWatchIdentity('episode', item.id, video.season ?? undefined, video.episode ?? undefined) : null
-                        if (!identity) {
+                        if (!identity || counts.get(`${video.season}:${video.episode}`)! > 1) {
                             unmappedBits++
                             continue
                         }
                         const accumulator = episodes.get(identity) ?? { season: video?.season ?? undefined, episode: video?.episode ?? undefined, watched: false }
+                        accumulator.videoId = video.id
                         accumulator.watched = true
                         episodes.set(identity, accumulator)
                     }
@@ -201,8 +231,10 @@ async function seriesRecords(scope: string, item: LibraryItem, videos: StremioSe
     const identity = canonicalWatchIdentity('episode', item.id, season, episode)
     if (identity && season !== undefined && episode !== undefined && offset !== null && offset > 0) {
         const videoId = typeof state.video_id === 'string' ? state.video_id : null
-        if (resumeVideoVerified(item.id, season, episode, videoId, videos)) {
+        const verifiedId = verifiedResumeVideoId(item.id, season, episode, videoId, videos)
+        if (verifiedId) {
             const accumulator = episodes.get(identity) ?? { season, episode, watched: false }
+            accumulator.videoId = verifiedId
             accumulator.positionMs = Math.round(offset)
             const durationMs = positiveDuration(state.duration)
             if (durationMs !== null) accumulator.durationMs = Math.round(durationMs)
@@ -212,9 +244,13 @@ async function seriesRecords(scope: string, item: LibraryItem, videos: StremioSe
         }
     }
     const records: WatchStateRecord[] = [...surfaced.values()]
+    const itemLastWatched = epochMs(state.lastWatched)
+    const slotVideoId = typeof state.video_id === 'string' ? state.video_id : null
+    const slotVerified = season !== undefined && episode !== undefined && itemLastWatched !== null
+        && verifiedResumeVideoId(item.id, season, episode, slotVideoId, videos) !== null
     for (const [episodeIdentity, accumulator] of episodes) {
         const record: WatchStateRecord = {
-            id: `episode:${item.id}:${accumulator.season}:${accumulator.episode}`,
+            id: `episode:${accumulator.videoId ?? `${item.id}:${accumulator.season}:${accumulator.episode}`}`,
             title: item.name,
             type: 'episode',
             identities: [episodeIdentity],
@@ -227,13 +263,24 @@ async function seriesRecords(scope: string, item: LibraryItem, videos: StremioSe
         }
         if (accumulator.positionMs !== undefined) record.positionMs = accumulator.positionMs
         if (accumulator.durationMs !== undefined) record.durationMs = accumulator.durationMs
+        const logged = accumulator.watched && accumulator.season !== undefined && accumulator.episode !== undefined
+            ? dates?.get(episodeDateKey(item.id, accumulator.season, accumulator.episode)) ?? null : null
+        const loggedAt = logged !== null && (itemLastWatched === null || logged <= itemLastWatched + EVENT_CLOCK_TOLERANCE_MS) ? logged : null
+        const isSlot = slotVerified && accumulator.season === season && accumulator.episode === episode
+        if (loggedAt !== null) record.playedAt = loggedAt
+        if (isSlot) {
+            record.resumeSlot = true
+            if (accumulator.positionMs !== undefined) record.resumePlayedAt = itemLastWatched
+            else if (record.playedAt === null) record.playedAt = itemLastWatched
+        }
+        if (record.playedAt !== null || (record.resumePlayedAt ?? null) !== null) record.dateConfidence = 'exact'
         records.push(record)
     }
     return records
 }
 
-async function recordsForItem(scope: string, item: LibraryItem, videos: StremioSeriesVideo[] | null): Promise<WatchStateRecord[]> {
-    if (item.raw.removed === true) {
+async function recordsForItem(scope: string, item: LibraryItem, videos: StremioSeriesVideo[] | null, dates: ReadonlyMap<string, number> | null): Promise<WatchStateRecord[]> {
+    if (!isLiveLibraryRow(item.raw)) {
         return hasAnyState(item.state)
             ? [await unmappedRecord(scope, item, ['This item was removed from the Stremio library. Its retained watch state is listed for review and will not be imported.'])]
             : []
@@ -244,42 +291,15 @@ async function recordsForItem(scope: string, item: LibraryItem, videos: StremioS
             : []
     }
     if (item.kind === 'movie') return movieRecords(scope, item)
-    return seriesRecords(scope, item, videos)
+    return seriesRecords(scope, item, videos, dates)
 }
 
-async function orderedSeriesVideos(loader: StremioWatchSourceOptions['seriesVideos'], id: string): Promise<StremioSeriesVideo[] | null> {
-    if (!loader) return null
-    const list = await Promise.resolve(loader(id)).catch(() => null)
-    if (!Array.isArray(list) || list.length === 0) return null
-    const ids = new Set<string>()
-    const coordinates = new Set<string>()
-    for (const video of list) {
-        if (!isRecord(video) || typeof video.id !== 'string' || !video.id
-            || !Number.isSafeInteger(video.season) || Number(video.season) < 0
-            || !Number.isSafeInteger(video.episode) || Number(video.episode) < 1) return null
-        const key = `${video.season}:${video.episode}`
-        if (ids.has(video.id) || coordinates.has(key)) return null
-        ids.add(video.id)
-        coordinates.add(key)
-    }
-    const videos = list.filter((video): video is StremioSeriesVideo => isRecord(video) && typeof video.id === 'string')
-    videos.sort((a, b) => {
-        const seasonA = typeof a.season === 'number' ? a.season : Number.MAX_SAFE_INTEGER
-        const seasonB = typeof b.season === 'number' ? b.season : Number.MAX_SAFE_INTEGER
-        if (seasonA !== seasonB) return seasonA - seasonB
-        const episodeA = typeof a.episode === 'number' ? a.episode : Number.MAX_SAFE_INTEGER
-        const episodeB = typeof b.episode === 'number' ? b.episode : Number.MAX_SAFE_INTEGER
-        if (episodeA !== episodeB) return episodeA - episodeB
-        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-    })
-    return videos.length > 0 ? videos : null
-}
 
 export function createStremioWatchSource(options: StremioWatchSourceOptions): WatchStateSource {
     const { connectionId, label, subject, scope } = options
     const notes = [
         'The Stremio library is account-global: this source reads every profile that shares the signed-in account.',
-        'Stremio stores no per-episode watch dates: migrated episodes are undated rather than dated with an invented time.',
+        'Stremio stores no per-episode watch dates: episodes are dated only from the AIOManager watch history or the current resume episode, and the rest are sent undated.',
         'A series marked watched without per-episode data cannot be expanded to individual episodes.',
     ]
 
@@ -292,18 +312,30 @@ export function createStremioWatchSource(options: StremioWatchSourceOptions): Wa
         const entries = libraryEntries(result)
         const capped = entries.length > MAX_LIBRARY_ITEMS
         const items: LibraryItem[] = []
+        let skippedNoId = 0
         for (const entry of capped ? entries.slice(0, MAX_LIBRARY_ITEMS) : entries) {
             const item = parseLibraryItem(entry)
+            if (item === null) {
+                skippedNoId++
+                continue
+            }
+            if (options.isDeletedItem?.(item.id, epochMs(item.raw._mtime) ?? 0)) continue
             if (item.kind !== null || hasAnyState(item.state)) items.push(item)
         }
         const videosCache = new Map<string, Promise<StremioSeriesVideo[] | null>>()
-        const seriesVideos = (id: string): Promise<StremioSeriesVideo[] | null> => {
-            const cached = videosCache.get(id)
+        const seriesVideos = (id: string, type: string): Promise<StremioSeriesVideo[] | null> => {
+            const key = JSON.stringify([id, type])
+            const cached = videosCache.get(key)
             if (cached) return cached
-            const promise = orderedSeriesVideos(options.seriesVideos, id)
-            videosCache.set(id, promise)
+            const promise = options.readSeriesVideos ? options.readSeriesVideos(id, type, signal).then(list => {
+                if (!Array.isArray(list) || list.length === 0 || list.some(video => !isRecord(video) || typeof video.id !== 'string' || !video.id
+                    || [video.season, video.episode].some(value => value != null && (!Number.isSafeInteger(value) || Number(value) < 0)))) return null
+                return list
+            }).catch(() => null) : Promise.resolve(null)
+            videosCache.set(key, promise)
             return promise
         }
+        const dates = options.watchEvents ? exactEpisodeDates(options.watchEvents(), Date.now()) : null
         const records: WatchStateRecord[] = []
         let done = 0
         const queue = [...items]
@@ -311,11 +343,11 @@ export function createStremioWatchSource(options: StremioWatchSourceOptions): Wa
             while (queue.length) {
                 signal.throwIfAborted()
                 const item = queue.shift() as LibraryItem
-                const needsVideos = item.raw.removed !== true && item.kind === 'series'
+                const needsVideos = isLiveLibraryRow(item.raw) && item.kind === 'series'
                     && ((typeof item.state.watched === 'string' && item.state.watched !== '')
                         || (positiveDuration(item.state.timeOffset) !== null && intOrUndefined(item.state.season) !== undefined && intOrUndefined(item.state.episode) !== undefined))
-                const videos = needsVideos ? await seriesVideos(item.id) : null
-                records.push(...(await recordsForItem(scope, item, videos)))
+                const videos = needsVideos ? await seriesVideos(item.id, typeof item.raw.type === 'string' ? item.raw.type : 'series') : null
+                records.push(...(await recordsForItem(scope, item, videos, dates)))
                 done++
                 if (done % 25 === 0 || done === items.length) progress?.(`Reading watch state: ${done.toLocaleString()} of ${items.length.toLocaleString()} library items`)
             }
@@ -324,6 +356,7 @@ export function createStremioWatchSource(options: StremioWatchSourceOptions): Wa
         records.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
         const snapshotNotes = [...notes]
         if (capped) snapshotNotes.push(`The Stremio library exceeded ${MAX_LIBRARY_ITEMS.toLocaleString()} items, so this read is partial; only the first ${MAX_LIBRARY_ITEMS.toLocaleString()} items are listed.`)
+        if (skippedNoId > 0) snapshotNotes.push(skippedNoIdRowsNote(skippedNoId))
         return { connectionId, label, subject, scope, records, complete: !capped, notes: snapshotNotes }
     }
 

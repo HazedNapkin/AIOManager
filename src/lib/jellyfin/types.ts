@@ -35,6 +35,20 @@ export interface JellyfinSignIn {
     serverId?: string
 }
 
+/**
+ * Raw Quick Connect envelope from Initiate and Connect. Secret and Code are
+ * validated by the client before the envelope is handed to callers;
+ * Authenticated only turns true after the user approved the code in their own
+ * Jellyfin app. The Secret is a one-time value the server consumes on
+ * AuthenticateWithQuickConnect.
+ */
+export interface JellyfinQuickConnectResult {
+    Secret?: string
+    Code?: string
+    Authenticated?: boolean
+    [key: string]: unknown
+}
+
 /** Shape of GET /System/Info/Public (and the common subset of /System/Info). */
 export interface JellyfinSystemInfo {
     ServerName?: string
@@ -42,6 +56,12 @@ export interface JellyfinSystemInfo {
     ProductName?: string
     Id?: string
     OperatingSystem?: string
+    /** AIOMetadata exposes its addon release as aiostreams.version.tag. */
+    aiostreams?: {
+        version?: {
+            tag?: string
+        }
+    }
     [key: string]: unknown
 }
 
@@ -58,6 +78,8 @@ export interface JellyfinServerDetails {
     serverName?: string
     version?: string
     packageName?: string
+    /** Product release reported by a facade-specific version field, when verified. */
+    addonVersion?: string
 }
 
 /** Per-item user data relevant to watched/resume state. */
@@ -66,6 +88,9 @@ export interface JellyfinUserData {
     PlaybackPositionTicks?: number
     LastPlayedDate?: string
     PlayCount?: number
+    /** The user's 0-10 rating; null or absent when unrated. */
+    Rating?: number | null
+    IsFavorite?: boolean
     [key: string]: unknown
 }
 
@@ -111,6 +136,13 @@ export interface JellyfinItemResult {
      * Never set on final client results and never persisted.
      */
     inProgress?: true
+    /**
+     * Present only on reads requested with DatePlayed sorting: true when the
+     * server accepted the sort, false when a 400 downgraded the read to
+     * unsorted paging. Consumers that rely on recency order (head-only card
+     * reads) must fall back to the archive walk when this is false.
+     */
+    sortAccepted?: boolean
     /** The bound this read applied: 50 for resume, 500 for played. */
     limit: number
 }
@@ -118,6 +150,12 @@ export interface JellyfinItemResult {
 export interface JellyfinPagedReadOptions {
     maxItems?: number
     pageSize?: number
+    /** Windows kept in flight during a walk (results still process in window order); default 1. */
+    windowConcurrency?: number
+    /** Retries per page for transient failures (timeout, network, server); default 0. */
+    pageRetries?: number
+    /** First retry delay in ms; doubles per retry. */
+    retryDelayMs?: number
     /** Same-client, single-use head observation for the initial archive walk only. */
     prefetchedHead?: JellyfinItemResult
     /**
@@ -133,6 +171,7 @@ export interface JellyfinItemQuery {
     ids?: string[]
     parentId?: string
     includeItemTypes?: string
+    anyProviderIdEquals?: string[]
     recursive?: boolean
     startIndex?: number
     limit?: number
@@ -143,6 +182,9 @@ export interface JellyfinUserDataUpdate {
     PlaybackPositionTicks?: number
     LastPlayedDate?: string
     PlayCount?: number
+    /** 0-10 user rating. */
+    Rating?: number
+    IsFavorite?: boolean
 }
 
 /** Backward-compatible alias for the played-history result. */
@@ -212,16 +254,31 @@ export interface JellyfinClient {
     listPublicUsers(signal?: AbortSignal): Promise<JellyfinUser[]>
     signIn(username: string, password: string, signal?: AbortSignal): Promise<JellyfinSignIn>
     connectToken(accessToken: string, userId?: string, signal?: AbortSignal): Promise<JellyfinSignIn>
+    /** GET /QuickConnect/Enabled. False when the server lacks or refuses the endpoint; transport failures throw. */
+    quickConnectEnabled(signal?: AbortSignal): Promise<boolean>
+    /** POST /QuickConnect/Initiate. Returns the pending code shown to the user and its one-time secret. */
+    quickConnectInitiate(signal?: AbortSignal): Promise<JellyfinQuickConnectResult>
+    /** GET /QuickConnect/Connect?secret=…. A 404 means the secret is unknown, expired or consumed. */
+    quickConnectState(secret: string, signal?: AbortSignal): Promise<JellyfinQuickConnectResult>
+    /** POST /Users/AuthenticateWithQuickConnect. Consumes the approved secret and returns the session. */
+    authenticateWithQuickConnect(secret: string, signal?: AbortSignal): Promise<JellyfinSignIn>
     listUsers(accessToken: string, signal?: AbortSignal): Promise<JellyfinUser[]>
     getUser(accessToken: string, userId: string, signal?: AbortSignal): Promise<JellyfinUser>
+    getSessionUser(accessToken: string, signal?: AbortSignal): Promise<JellyfinUser | null>
     inspect(accessToken: string, user: JellyfinUser, signal?: AbortSignal): Promise<JellyfinServerDetails>
     readItem(accessToken: string, userId: string, itemId: string, signal?: AbortSignal): Promise<JellyfinItem>
     readWatchItem(accessToken: string, userId: string, itemId: string, signal?: AbortSignal): Promise<JellyfinItem>
     readResume(accessToken: string, userId: string, signal?: AbortSignal): Promise<JellyfinItemResult>
-    readPlayed(accessToken: string, userId: string, signal?: AbortSignal): Promise<JellyfinItemResult>
+    readPlayed(accessToken: string, userId: string, signal?: AbortSignal, onProgress?: JellyfinPagedReadOptions['onProgress'], parallelHeadPages?: boolean, pageRetries?: number): Promise<JellyfinItemResult>
+    /** One sorted 25-row probe of the played head prefix for cheap freshness checks. */
+    probePlayedHead(accessToken: string, userId: string, signal?: AbortSignal): Promise<{ items: JellyfinItem[]; total: number | null }>
     readAllPlayed(accessToken: string, userId: string, options?: JellyfinPagedReadOptions, signal?: AbortSignal): Promise<JellyfinItemResult>
     readAllResume(accessToken: string, userId: string, options?: JellyfinPagedReadOptions, signal?: AbortSignal): Promise<JellyfinItemResult>
     readAllLibrary(accessToken: string, userId: string, options?: JellyfinPagedReadOptions, signal?: AbortSignal): Promise<JellyfinItemResult>
+    /** Full favorites walk over Movies and Episodes at the library page window. */
+    readAllFavorites(accessToken: string, userId: string, options?: JellyfinPagedReadOptions, signal?: AbortSignal): Promise<JellyfinItemResult>
     queryUserItems(accessToken: string, userId: string, query: JellyfinItemQuery, signal?: AbortSignal): Promise<JellyfinItem[]>
+
+    queryUserItemsPage(accessToken: string, userId: string, query: JellyfinItemQuery, signal?: AbortSignal): Promise<{ items: JellyfinItem[]; total: number | null }>
     readSessions(accessToken: string, userId: string, signal?: AbortSignal): Promise<JellyfinSession[]>
 }

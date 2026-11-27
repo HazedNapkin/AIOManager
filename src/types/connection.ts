@@ -12,7 +12,7 @@ export interface MediaServerIdentity {
     packageName?: string
     userId: string
     userName: string
-    authMethod: 'password' | 'token'
+    authMethod: 'password' | 'token' | 'quickconnect'
     lastCheckedAt: number
 }
 
@@ -35,6 +35,8 @@ export interface Connection {
     driverConfig?: HydraDriverConfig
     displayName?: string
     mediaServer?: MediaServerIdentity
+    /** Incarnation token: minted per add, carried on bound server rules and credentials so a delayed cleanup of a removed incarnation never claims the re-added one's rows. */
+    generation?: string
 }
 
 export interface NuvioPluginDescriptor {
@@ -57,14 +59,14 @@ export interface PlatformDriver {
 // Media connections have their own API contract; they are never addon sources or targets.
 // Retain legacy addon platforms whose stored records predate runtime capabilities.
 export function isAddonConnection(c: Pick<Connection, 'platform' | 'connectionType' | 'capabilities'>): boolean {
-    if (c.platform === 'jellyfin') return false
+    if (c.platform === 'jellyfin' || c.platform === 'realstream') return false
     return c.connectionType === 'hydra-outbound'
         || c.platform === 'stremio'
         || c.platform === 'nuvio'
-        || c.platform === 'realstream'
         || c.capabilities?.includes('addons') === true
 }
 
 export function isSyncEligibleConnection(c: Connection): boolean {
+    if (c.connectionType === 'hydra-inbound') return false
     return isAddonConnection(c) && (c.connectionType === 'hydra-outbound' || c.platform !== 'stremio')
 }

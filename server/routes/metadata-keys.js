@@ -1,8 +1,12 @@
 import db from '../db.js'
+import { kvHeadSource } from '../lib/kv-head.js'
 import { encrypt, decrypt } from '../crypto.js'
 import { PRIMARY_KEY, FALLBACK_KEYS } from '../keys.js'
-import { verifyAuth } from '../auth.js'
-import { isSafeUrlResolved } from '../utils/ssrf.js'
+import { verifyAuth, timingSafeEqual, authenticateDeviceCredential } from '../auth.js'
+import { getCachedAuthBound, hashAuthPassword, passwordCacheKey } from '../state.js'
+import { assertWritablePrimary } from '../admin/account-state.js'
+import { isSafeUrl } from '../utils/ssrf.js'
+import { guardedWebFetch } from '../utils/safe-fetch.js'
 import { maskContext } from '../utils/log-helpers.js'
 import { invalidateUserKey } from '../lib/user-key-cache.js'
 
@@ -56,8 +60,8 @@ function isValidKeyValue(key) {
     return typeof key === 'string' && key.trim().length > 0 && key.length <= 4096
 }
 
-async function upsertMetadataKey(userId, provider, encryptedKey, keyFormat, now) {
-    await db.run(
+async function upsertMetadataKey(tx, userId, provider, encryptedKey, keyFormat, now) {
+    await tx.run(
         `INSERT INTO metadata_keys (user_id, provider, encrypted_key, key_format, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (user_id, provider) DO UPDATE SET
@@ -66,6 +70,21 @@ async function upsertMetadataKey(userId, provider, encryptedKey, keyFormat, now)
             updated_at = excluded.updated_at`,
         [userId, provider, encryptedKey, keyFormat, now, now]
     )
+}
+
+async function workspaceBinding(userId) {
+    const row = await db.get(`SELECT password FROM ${kvHeadSource()} WHERE key = $1`, [userId])
+    return row ? String(row.password ?? '') : null
+}
+
+async function withWorkspaceBinding(userId, binding, write) {
+    return db.tx(async tx => {
+        const lock = db.type === 'postgres' ? ' FOR UPDATE' : ''
+        const row = await tx.get(`SELECT password FROM kv_store WHERE key = $1${lock}`, [userId])
+        if (!row || String(row.password ?? '') !== binding) return false
+        await write(tx)
+        return true
+    }, { immediate: true })
 }
 
 export function registerMetadataKeysRoutes(fastify) {
@@ -100,7 +119,14 @@ export function registerMetadataKeysRoutes(fastify) {
         }
     }, async (request, reply) => {
         const authUser = await verifyAuth(request)
-        if (!authUser) { reply.status(401); return { error: 'Unauthorized' } }
+        const binding = authUser ? await workspaceBinding(authUser) : null
+        const boundAuth = request.deviceAuth
+            ? (await authenticateDeviceCredential(authUser, request.headers['x-sync-device'], request.headers['x-sync-password'])).ok
+            : timingSafeEqual(getCachedAuthBound(passwordCacheKey(authUser), binding), hashAuthPassword(request.headers['x-sync-password']))
+        if (!authUser || binding === null || !boundAuth) {
+            reply.status(401); return { error: 'Unauthorized' }
+        }
+        assertWritablePrimary()
 
         const { provider: rawProvider, key: rawKey } = request.body || {}
         const provider = normalizeProvider(rawProvider)
@@ -116,7 +142,8 @@ export function registerMetadataKeysRoutes(fastify) {
         const now = Date.now()
 
         try {
-            await upsertMetadataKey(authUser, provider, encrypt(key, PRIMARY_KEY), keyFormat, now)
+            const saved = await withWorkspaceBinding(authUser, binding, tx => upsertMetadataKey(tx, authUser, provider, encrypt(key, PRIMARY_KEY), keyFormat, now))
+            if (!saved) { reply.status(401); return { error: 'Unauthorized' } }
             invalidateUserKey(authUser, provider)
         } catch (err) {
             fastify.log.error({ category: 'MetadataKeys' }, `Save failed for provider ${provider}: ${err.message}`)
@@ -196,6 +223,7 @@ export function registerMetadataKeysRoutes(fastify) {
     }, async (request, reply) => {
         const authUser = await verifyAuth(request)
         if (!authUser) { reply.status(401); return { error: 'Unauthorized' } }
+        assertWritablePrimary()
 
         const rawProvider = request.params.provider
         if (typeof rawProvider !== 'string' || !/^[a-z0-9_-]+$/i.test(rawProvider)) {
@@ -240,7 +268,7 @@ export function registerMetadataKeysRoutes(fastify) {
         }
     }, async (request, reply) => {
         const authUser = await verifyAuth(request)
-        if (!authUser) { reply.status(401); return { error: 'Unauthorized' } }
+        if (!authUser || !await db.get('SELECT 1 FROM kv_store WHERE key = $1', [authUser])) { reply.status(401); return { error: 'Unauthorized' } }
 
         const provider = normalizeProvider(request.params.provider)
         if (!provider) {
@@ -307,7 +335,14 @@ export function registerMetadataKeysRoutes(fastify) {
         }
     }, async (request, reply) => {
         const authUser = await verifyAuth(request)
-        if (!authUser) { reply.status(401); return { error: 'Unauthorized' } }
+        const binding = authUser ? await workspaceBinding(authUser) : null
+        const boundAuth = request.deviceAuth
+            ? (await authenticateDeviceCredential(authUser, request.headers['x-sync-device'], request.headers['x-sync-password'])).ok
+            : timingSafeEqual(getCachedAuthBound(passwordCacheKey(authUser), binding), hashAuthPassword(request.headers['x-sync-password']))
+        if (!authUser || binding === null || !boundAuth) {
+            reply.status(401); return { error: 'Unauthorized' }
+        }
+        assertWritablePrimary()
 
         const { aiometadataUrl: rawUrl, uuid: rawUuid, password, addonPassword } = request.body || {}
         const baseUrl = typeof rawUrl === 'string' ? rawUrl.trim().replace(/\/+$/, '') : ''
@@ -317,7 +352,7 @@ export function registerMetadataKeysRoutes(fastify) {
         }
 
         const targetUrl = `${baseUrl}/api/config/load/${encodeURIComponent(uuid)}`
-        if (!(await isSafeUrlResolved(targetUrl))) {
+        if (!isSafeUrl(targetUrl)) {
             reply.status(400); return { error: 'Invalid AIOMetadata URL' }
         }
 
@@ -327,7 +362,7 @@ export function registerMetadataKeysRoutes(fastify) {
             const timeout = setTimeout(() => controller.abort(), 15000)
             let response
             try {
-                response = await fetch(targetUrl, {
+                response = await guardedWebFetch(targetUrl, {
                     method: 'POST',
                     signal: controller.signal,
                     headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
@@ -354,6 +389,7 @@ export function registerMetadataKeysRoutes(fastify) {
                 reply.status(502); return { error: 'Could not reach AIOMetadata instance' }
             }
         } catch (err) {
+            if (err && err.code === 'ssrf-blocked') { reply.status(400); return { error: 'Invalid AIOMetadata URL' } }
             const aborted = err && err.name === 'AbortError'
             fastify.log.warn({ category: 'MetadataKeys' }, `AIOMetadata import fetch failed: ${aborted ? 'timeout' : err.message}`)
             reply.status(502); return { error: 'Could not reach AIOMetadata instance' }
@@ -369,22 +405,21 @@ export function registerMetadataKeysRoutes(fastify) {
 
         const imported = []
         const now = Date.now()
-        for (const [rawProvider, rawValue] of Object.entries(apiKeys)) {
-            const provider = normalizeProvider(rawProvider)
-            if (!provider) continue
-            const keyStr = typeof rawValue === 'string'
-                ? rawValue.trim()
-                : (rawValue == null ? '' : String(rawValue).trim())
-            if (!isValidKeyValue(keyStr)) continue
-            const keyFormat = detectKeyFormat(keyStr)
-            try {
-                await upsertMetadataKey(authUser, provider, encrypt(keyStr, PRIMARY_KEY), keyFormat, now)
-                invalidateUserKey(authUser, provider)
+        const saved = await withWorkspaceBinding(authUser, binding, async tx => {
+            for (const [rawProvider, rawValue] of Object.entries(apiKeys)) {
+                const provider = normalizeProvider(rawProvider)
+                if (!provider) continue
+                const keyStr = typeof rawValue === 'string'
+                    ? rawValue.trim()
+                    : (rawValue == null ? '' : String(rawValue).trim())
+                if (!isValidKeyValue(keyStr)) continue
+                const keyFormat = detectKeyFormat(keyStr)
+                await upsertMetadataKey(tx, authUser, provider, encrypt(keyStr, PRIMARY_KEY), keyFormat, now)
                 imported.push({ provider, keyFormat })
-            } catch (err) {
-                fastify.log.warn({ category: 'MetadataKeys' }, `Import save failed for provider ${provider}: ${err.message}`)
             }
-        }
+        })
+        if (!saved) { reply.status(401); return { error: 'Unauthorized' } }
+        for (const { provider } of imported) invalidateUserKey(authUser, provider)
 
         fastify.log.info({ category: 'MetadataKeys' }, `Imported ${imported.length} metadata key(s) for user ${maskContext(authUser)} from AIOMetadata.`)
         return { imported }

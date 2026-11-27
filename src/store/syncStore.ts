@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
-import { useAccountStore, getStremioAuthKey } from './accountStore'
+import { useAccountStore, getStremioAuthKey, getStremioConnections } from './accountStore'
 import type { AddonDescriptor } from '@/types/addon'
 import { useAddonStore } from './addonStore'
 import { useProfileStore } from './profileStore'
@@ -10,17 +10,27 @@ import { useAuthStore } from './authStore'
 import { useVaultStore } from './vaultStore'
 import { toast } from '@/hooks/use-toast'
 import { deriveSyncToken } from '@/lib/crypto'
-import { resilientFetch } from '@/lib/api-resilience'
+import { getSyncPasswordHeader } from '@/lib/sync-auth'
+import { resilientFetch, syncUploadTimeoutMs, SYNC_PULL_TIMEOUT_MS } from '@/lib/api-resilience'
 import { compressSyncPayload, decompressSyncPayload } from '@/lib/sync-payload-codec'
+import { dedupeCanonicalAddons } from '@/lib/canonical-addons-dedup'
+import * as capability from '@/lib/canonical-v2-capability'
 import { decodeSyncBlob, isValidAvatarPayload, isValidWatchPayload } from '@/lib/sync-blob-decode'
-import { applySyncedSettings, readSyncedSettings } from '@/lib/synced-settings'
+import { applySyncedSettings, markSyncedSettingsPushed, readSyncedSettings, snapshotSyncedSettingsValues } from '@/lib/synced-settings'
 import { resolveRestoreSaltPolicy } from '@/lib/salt-policy'
 import { serverHasStremioCredential, canonicalMembershipChanged } from '@/lib/canonical-visibility'
 import { needsCredentialHeal } from '@/lib/credential-heal'
-import { mergeDeletedEventMaps } from '@/lib/event-tombstones'
+import { mergeDeletedEventMaps, mergeWatchEventsById } from '@/lib/event-tombstones'
 import { mergeNotesTrash, filterNotesByTrash } from '@/lib/notes-tombstones'
 import { shouldSendPullEtag, readServerSyncTimestamp, shouldMirrorAccountPull } from '@/lib/pull-restore'
 import { setActiveWorkspace, getActiveWorkspaceId, ANON_WORKSPACE_ID } from '@/lib/workspace-persistence'
+import {
+    readPendingPushMarker,
+    writePendingPushMarker,
+    pendingPushDue,
+    noteConfirmedPush,
+    readLastConfirmedPushAt,
+} from '@/lib/pending-push-marker'
 import {
     bindRepublishHost,
     learnServerCredentialedAccounts,
@@ -37,6 +47,8 @@ import { resetAllStores } from '@/lib/store-coordinator'
 import { trace } from '@/lib/trace'
 import {
     computeHash,
+    serializeStateForPush,
+    payloadBytesIfOver,
     acquireSyncLock,
     readIdentityProfile,
     writeIdentityProfile,
@@ -49,18 +61,55 @@ import {
     isAccountsHydrationComplete,
     LEGACY_SYNC_PASSWORD_KEY,
     syncRuntime,
+    armSyncPushDebounce,
+    flushSyncPushDebounce,
     resolveCloudIdentity,
     captureSyncOwnership,
     type SyncOwnership,
 } from './sync-store-helpers'
 export { markAccountsHydrated, readIdentityProfile, getSyncApiPath } from './sync-store-helpers'
 import {
+    endSessionAuthKey,
     getSessionSyncCredential,
     saveSessionSyncToken,
 } from '@/lib/session-sync-token'
+import { exportAvatarValue } from '@/lib/avatar-export'
+
+function clearVaultSyncRuntime() {
+    syncRuntime.lastPulledVaultTombstones = null
+    syncRuntime.vaultImportAccount = null
+    syncRuntime.vaultImportWorkspace = null
+    syncRuntime.vaultImportReady = false
+    syncRuntime.vaultCloudKnownEmpty = false
+    syncRuntime.pendingVaultRetry = false
+    syncRuntime.pendingRetry = false
+}
 
 // Suppress toasts during initial boot to prevent React "state update on unmounted component" warnings
 setTimeout(() => { syncRuntime.appReady = true }, 3000)
+
+// A health probe decides whether pushes may use the deduplicated canonicalAddons
+// form. Servers that do not advertise the acknowledging protocol keep receiving the
+// legacy inline field.
+async function probeServerCanonicalAddonsV2(apiPath: string): Promise<capability.CanonicalV2Probe> {
+    try {
+        const res = await resilientFetch(`${apiPath}/health`, { timeout: 5000 })
+        if (!res.ok) return 'unknown'
+        return capability.readCanonicalV2Probe(await res.json().catch(() => null))
+    } catch {
+        return 'unknown'
+    }
+}
+
+// A wrong-key AES-GCM decrypt throws an OperationError with an empty message; the push log and toast must never show a blank reason.
+export function pushErrorMessage(error: unknown): string {
+    const err = error as Error
+    if (err.message) return err.message
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+        return 'The sync request was aborted before the server answered; the connection may be too slow or interrupted. Try again on a stronger network.'
+    }
+    return `${err.name || 'Unknown error'}: could not unlock saved data (an account may need signing in)`
+}
 
 // Identity profile lives outside the churnable auth object: session resets, 401 wipes and
 // expiry paths must never erase the user's chosen name or avatar. The id stamp scopes the
@@ -98,6 +147,8 @@ interface SyncState {
     lastSyncedNotesCount: number | null
     lastAppliedAccountCount: number | null
     lastSyncedAccountIds: string[] | null
+    /** The cloud ETag lastSyncedAccountIds was recorded with; cleanup trusts the ids only for this ETag. */
+    lastSyncedAccountIdsEtag: string | null
     lastAppliedAddonCount: number | null
     serverStremioCredentialedAccounts: string[] | null
     // True only when an authenticated+unlocked session has NO usable server credential
@@ -146,6 +197,7 @@ export const useSyncStore = create<SyncState>()(
             lastSyncedNotesCount: null,
             lastAppliedAccountCount: null,
             lastSyncedAccountIds: null,
+            lastSyncedAccountIdsEtag: null,
             lastAppliedAddonCount: null,
             serverStremioCredentialedAccounts: null,
             needsReauth: false,
@@ -269,13 +321,15 @@ export const useSyncStore = create<SyncState>()(
                     }
                     const syncToken = await deriveSyncToken(password)
 
+                    const registrationBody = JSON.stringify(emptyState)
                     const res = await resilientFetch(`${apiPath}/sync/${newId}`, {
                         method: 'POST',
                         headers: {
                             'Content-Type': 'application/json',
                             'x-sync-password': syncToken
                         },
-                        body: JSON.stringify(emptyState)
+                        body: registrationBody,
+                        timeout: syncUploadTimeoutMs(registrationBody.length),
                     })
 
                     if (!res.ok) throw new Error("Failed to register account on server.")
@@ -299,10 +353,26 @@ export const useSyncStore = create<SyncState>()(
                         throw setupError
                     }
 
+                    const [{ useNotesStore }, { useWatchEventStore }] = await Promise.all([import('@/store/notesStore'), import('@/store/watchEventStore')])
+                    // A locked session can still hold the previous workspace in memory; none of it may reach this one.
+                    syncRuntime.lastPulledNotes = null
+                    syncRuntime.lastPulledNotesTrash = null
+                    syncRuntime.lastPulledDeletedWatchEvents = null
+                    syncRuntime.lastPulledCloudAvatar = null
+                    useNotesStore.getState().resetLocal()
+                    useWatchEventStore.getState().reset({ memoryOnly: true })
+
                     // A fresh workspace starts in a fresh namespace; the wipe
                     // above already cleared the signed-out one.
+                    clearVaultSyncRuntime()
                     setActiveWorkspace(newId)
+                    await useVaultStore.getState().initialize()
+                    syncRuntime.vaultImportAccount = newId
+                    syncRuntime.vaultImportWorkspace = getActiveWorkspaceId()
+                    syncRuntime.vaultImportReady = true
+                    syncRuntime.vaultCloudKnownEmpty = true
                     writeIdentityProfile(newId, name, null)
+                    try { localStorage.setItem('aiom_show_sync_id_reminder', newId) } catch { /* the reminder is best-effort */ }
                     set({
                         auth: { id: newId, password, name, avatar: null, isAuthenticated: true },
                         lastSyncedAt: readServerSyncTimestamp(registration.syncedAt),
@@ -321,8 +391,6 @@ export const useSyncStore = create<SyncState>()(
                         saveSessionSyncToken(newId, syncToken, btoa(String.fromCharCode(...syncKeyRaw)))
                     } catch { /* best-effort: this session still has the password in memory */ }
 
-                    // Set flag to show post-login reminder (Since the registration dialog is hidden too fast)
-                    localStorage.setItem('aiom_show_sync_id_reminder', 'true')
                     await get().syncToRemote(false)
 
                     toast({ title: "Account Created", description: "Welcome to AIOManager." })
@@ -345,6 +413,14 @@ export const useSyncStore = create<SyncState>()(
                 // Select the target persistence namespace before importing any state.
                 const priorWorkspace = recovery?.priorWorkspace ?? getActiveWorkspaceId()
                 setActiveWorkspace(id)
+                if (syncRuntime.vaultImportAccount !== id || syncRuntime.vaultImportWorkspace !== getActiveWorkspaceId()) {
+                    const pendingSameAccount = priorWorkspace === id && get().auth.id === id && syncRuntime.pendingVaultRetry
+                    clearVaultSyncRuntime()
+                    if (pendingSameAccount) {
+                        syncRuntime.pendingRetry = true
+                        syncRuntime.pendingVaultRetry = true
+                    }
+                }
                 // A newer pull or session transition invalidates this continuation.
                 const pullToken = recovery?.ownership.seq ?? ++syncRuntime.pullSeq
                 if (!recovery) syncRuntime.adoptedSeq = null
@@ -380,6 +456,39 @@ export const useSyncStore = create<SyncState>()(
                             saveSessionSyncToken(id, syncToken, btoa(String.fromCharCode(...syncKeyRaw)))
                         } catch { /* best-effort: this session still has the password in memory */ }
                     }
+                    // Runs only on a certified pull: a full apply passes the blob's account ids, and a
+                    // trusted 304 passes the ids recorded with the unchanged ETag.
+                    const scheduleAccountServerCleanup = (blobAccountIds: string[] | null) => {
+                        setTimeout(() => {
+                            import('@/lib/account-server-cleanup').then(async m => {
+                                if (!ownership.current()) return
+                                const { auth } = get()
+                                if (!auth.isAuthenticated) return
+                                const accountsState = useAccountStore.getState()
+                                if (!accountsState.hydrated || !Array.isArray(accountsState.accounts) || !accountsState.deletedAccounts) return
+                                const syncToken = await getSyncPasswordHeader(auth)
+                                const call: Parameters<typeof m.reconcileAccountServerCleanup>[0]['call'] = (path, init) => fetch(`${apiPath}${path}`, { ...init, headers: { 'x-sync-password': syncToken, 'x-sync-user': auth.id } })
+                                await m.drainPendingAccountTombstoneLifts(call)
+                                await m.reconcileAccountServerCleanup({
+                                    call,
+                                    presentIds: accountsState.accounts.map(a => a.id),
+                                    blobAccountIds,
+                                    deletedAccounts: accountsState.deletedAccounts,
+                                    restoredAccounts: accountsState.restoredAccounts ?? {},
+                                })
+                                await m.drainPendingStremioCredentialCleanup({
+                                    call,
+                                    presentIds: accountsState.accounts.map(a => a.id),
+                                    stremioAccountIds: accountsState.accounts.filter(a => getStremioConnections(a).length > 0 || !!getStremioAuthKey(a)).map(a => a.id),
+                                })
+                                await m.drainPendingConnectionServerCleanup({
+                                    call,
+                                    presentAccountIds: () => useAccountStore.getState().accounts.map(a => a.id),
+                                    presentConnections: () => useAccountStore.getState().accounts.flatMap(a => (a.connections || []).map(c => `${a.id}:${c.id}`)),
+                                })
+                            }).catch(() => {})
+                        }, 4000)
+                    }
                     const storedEtag = get().lastSyncedCloudEtag
                     const sessionUnlocked = !!useAuthStore.getState().encryptionKey
                     // An evicted local store needs a full response despite an unchanged cloud ETag.
@@ -390,7 +499,10 @@ export const useSyncStore = create<SyncState>()(
                             localNotesEmpty = await isLocalNotesStoreEmpty()
                         } catch { localNotesEmpty = false }
                     }
-                    const sendPullEtag = get().pendingConflictAccountId !== id && shouldSendPullEtag({
+                    const vaultPullTrusted = syncRuntime.vaultImportReady
+                        && syncRuntime.vaultImportAccount === id
+                        && syncRuntime.vaultImportWorkspace === getActiveWorkspaceId()
+                    const sendPullEtag = vaultPullTrusted && get().pendingConflictAccountId !== id && shouldSendPullEtag({
                         storedEtag,
                         sessionUnlocked,
                         lastSyncedNotesCount: get().lastSyncedNotesCount,
@@ -423,7 +535,8 @@ export const useSyncStore = create<SyncState>()(
                     }
 
                     const res = await resilientFetch(`${apiPath}/sync/${id}`, {
-                        headers: pullHeaders
+                        headers: pullHeaders,
+                        timeout: SYNC_PULL_TIMEOUT_MS,
                     })
 
                     if (res.status === 304) {
@@ -443,6 +556,9 @@ export const useSyncStore = create<SyncState>()(
                             ? hydration.status === 'ok' && hydration.id === id
                             : !!storedEtag && sessionUnlocked
                         set({ lastSyncCheckedAt: new Date().toISOString(), ...(unchangedTrusted ? { isInitialSyncCompleted: true } : {}) })
+                        // An unchanged cloud copy still carries deleted-account residue; its account ids are the ones recorded with this ETag.
+                        // Registration or an account-less pull can move the ETag without new ids; those never match.
+                        if (unchangedTrusted && storedEtag && get().lastSyncedAccountIdsEtag === storedEtag) scheduleAccountServerCleanup(get().lastSyncedAccountIds)
                         if (!unchangedTrusted && !pendingAdopted) {
                             get().addLogEntry({
                                 type: 'pull',
@@ -600,7 +716,7 @@ export const useSyncStore = create<SyncState>()(
                             addons: d.addons || { version: '1.0', savedAddons: [] },
                             profiles: Array.isArray(d.profiles) ? d.profiles : [],
                             failover: d.failover || [],
-                            vault: Array.isArray(d.vault) ? d.vault : [],
+                            vault: d.vault,
                             vaultTombstones: Array.isArray(d.vaultTombstones) ? d.vaultTombstones : [],
                             notes: Array.isArray(d.notes) ? d.notes : [],
                             notesTrash: Array.isArray(d.notesTrash) ? d.notesTrash : [],
@@ -621,6 +737,13 @@ export const useSyncStore = create<SyncState>()(
                             deletedWatchEvents: (d.deletedWatchEvents && typeof d.deletedWatchEvents === 'object') ? d.deletedWatchEvents : {},
                             apiKeys: d.apiKeys,
                             accountStates: d.accountStates,
+                            // The credential sidecar and the deduped manifest map must survive the
+                            // login projection exactly as they survive a file import: dropping them
+                            // here leaves portable secrets and sync-blob manifests unusable at login.
+                            portableConnectionCredentials: (d.portableConnectionCredentials && typeof d.portableConnectionCredentials === 'object')
+                                ? d.portableConnectionCredentials
+                                : undefined,
+                            manifests: (d.manifests && typeof d.manifests === 'object') ? d.manifests : undefined,
                             discoverFavorites: d.discoverFavorites,
                             discoverPrefs: d.discoverPrefs,
                         }
@@ -702,7 +825,7 @@ export const useSyncStore = create<SyncState>()(
                     } else {
                         try {
                             const allowGen = saltPolicy.allowGenerate || (saltPolicy.refuse && bypassGuard)
-                            await useAuthStore.getState().unlockFromSync(password, saltPolicy.saltToUse, { allowGenerate: allowGen })
+                            await useAuthStore.getState().unlockFromSync(password, saltPolicy.saltToUse, { allowGenerate: allowGen, keepEqualKey: priorWorkspace === id && get().auth.isAuthenticated && get().auth.id === id })
                             unlockOk = true
                         } catch (e) {
                             if (import.meta.env.DEV) console.error("Failed to restore session from sync:", e)
@@ -739,6 +862,7 @@ export const useSyncStore = create<SyncState>()(
 
                     let decision = 'passive merge'
                     const postConflictPull = get().pendingConflictAccountId === id
+                    let blobAccountIds: string[] | null = null
 
                     if (syncData.accounts !== undefined) {
                         const remoteAccounts = Array.isArray(syncData.accounts) ? syncData.accounts : (syncData.accounts as Record<string, unknown> | null)?.accounts
@@ -748,7 +872,8 @@ export const useSyncStore = create<SyncState>()(
                         await useAccountStore.getState().importAccounts(syncData, true, mirror ? 'mirror' : 'merge', preUnlockEncryptionKey, ownership, 'sync')
                         ownership.assert()
                         syncRuntime.lastSyncedAccountCount = remoteAccounts.length
-                        set({ lastSyncedAccountIds: remoteAccounts.map(a => a.id as string) })
+                        blobAccountIds = remoteAccounts.map(a => a.id as string)
+                        set({ lastSyncedAccountIds: blobAccountIds, lastSyncedAccountIdsEtag: responseEtag ?? null })
                         const localIds = new Set(useAccountStore.getState().accounts.map(a => a.id))
                         if (localIds.size !== remoteAccounts.length || remoteAccounts.some(a => !localIds.has(a.id as string))) requestFollowUpPush()
                     }
@@ -768,16 +893,22 @@ export const useSyncStore = create<SyncState>()(
                     let authInstalled = false
                     let hydrationOk = false
                     let pullCompleted = false
+                    syncRuntime.vaultImportReady = false
+                    syncRuntime.vaultCloudKnownEmpty = false
                     // Avatar decode failure keeps push trust closed.
                     let avatarIncomplete: string | null = null
                     const setHydration = (status: 'ok' | 'failed') => {
                         // A newer pull owns the record slot by then; never overwrite it.
                         if (syncRuntime.hydration?.seq === pullToken) syncRuntime.hydration = { seq: pullToken, id, status, kind: 'pull' }
                     }
+                    // Purge server-side residue (rules, credentials, canonical rows) of accounts this
+                    // certified pull proves are gone. Runs from completePull, so only after hydration
+                    // and the avatar check succeeded.
                     const completePull = () => {
                         if (pullCompleted || !authInstalled || !hydrationOk || avatarIncomplete
                             || !pullCurrent() || get().auth.id !== id || !get().auth.isAuthenticated) return
                         pullCompleted = true
+                        scheduleAccountServerCleanup(blobAccountIds)
                         // Publish the ETag only after every response slice has applied.
                         set({
                             isInitialSyncCompleted: true,
@@ -871,6 +1002,7 @@ export const useSyncStore = create<SyncState>()(
                     if (secondary.notes && Array.isArray(secondary.notes)) {
                         const { useNotesStore } = await import('@/store/notesStore')
                         await useNotesStore.getState().importNotes(secondary.notes, ownership)
+                        fence()
                         syncRuntime.lastPulledNotes = secondary.notes as import('./notesStore').Note[]
                         set({ lastSyncedNotesCount: secondary.notes.length })
                         if (Array.isArray(secondary.notesTrash)) {
@@ -883,18 +1015,30 @@ export const useSyncStore = create<SyncState>()(
                         await useNotesStore.getState().importTrash(secondary.notesTrash, ownership)
                     }
                     fence()
-                    if (Array.isArray(secondary.vault) || Array.isArray(secondary.vaultTombstones)) {
+                    if (Array.isArray(secondary.vault)) {
                         const { useVaultStore } = await import('./vaultStore')
+                        const pulledVault = (secondary.vault || []) as import('@/types/vault').VaultKey[]
+                        const pulledVaultTombstones = (Array.isArray(secondary.vaultTombstones) ? secondary.vaultTombstones : []) as import('./vaultStore').VaultTombstone[]
+                        syncRuntime.vaultImportAccount = id
+                        syncRuntime.vaultImportWorkspace = ownership.workspace
+                        syncRuntime.vaultImportReady = false
+                        syncRuntime.vaultCloudKnownEmpty = pulledVault.length === 0 && pulledVaultTombstones.length === 0
                         await useVaultStore.getState().initialize(ownership)
                         // Initialization may return after losing ownership; fence before publishing markers.
                         fence()
-                        syncRuntime.lastPulledVaultTombstones = (secondary.vaultTombstones || []) as import('./vaultStore').VaultTombstone[]
-                        await useVaultStore.getState().importVault((secondary.vault || []) as import('@/types/vault').VaultKey[], (secondary.vaultTombstones || []) as import('./vaultStore').VaultTombstone[], ownership)
+                        syncRuntime.lastPulledVaultTombstones = pulledVaultTombstones
+                        await useVaultStore.getState().importVault(pulledVault, pulledVaultTombstones, ownership)
+                        fence()
+                        syncRuntime.vaultImportReady = true
+                    } else {
+                        pullIncomplete = 'Cloud vault is missing or malformed; a complete pull is required.'
                     }
                     fence()
 
                     if (secondary.settings) {
-                        applySyncedSettings(secondary.settings as Record<string, unknown>, !isLocalNewer)
+                        // Protect unsynced local edits: lastSyncedAt cannot see a setting changed
+                        // after a failed push, so "remote newer" must not adopt the cloud value over it.
+                        applySyncedSettings(secondary.settings as Record<string, unknown>, !isLocalNewer, { protectLocalEdits: true })
                     }
 
                     fence()
@@ -907,9 +1051,7 @@ export const useSyncStore = create<SyncState>()(
                         // Preserve cloud deletion markers when the deferred watch blob is unreadable.
                         if (!watchBlobBroken) syncRuntime.lastPulledDeletedWatchEvents = remoteDeleted
                         const mergedDeleted = mergeDeletedEventMaps(local.deletedEventKeys, remoteDeleted)
-                        const merged = new Map<string, Record<string, unknown>>()
-                        ;[...remoteEvents, ...local.events as unknown as Record<string, unknown>[]].forEach(e => merged.set(e.id as string, e))
-                        const mergedEvents = Array.from(merged.values())
+                        const mergedEvents = mergeWatchEventsById([...remoteEvents, ...local.events as unknown as Record<string, unknown>[]])
                             .sort((a, b) => (b.event_ts as number) - (a.event_ts as number))
                         const mergedSnapshot = { ...(secondary.watchSnapshot || {} as Record<string, unknown>), ...local.snapshot }
                         const remoteRollups = (secondary.watchEventRollups && typeof secondary.watchEventRollups === 'object')
@@ -920,7 +1062,7 @@ export const useSyncStore = create<SyncState>()(
 
                     fence()
                     if (Array.isArray(secondary.customThemes) && secondary.customThemes.length > 0) {
-                        applySyncedSettings({ customThemes: secondary.customThemes }, true)
+                        applySyncedSettings({ customThemes: secondary.customThemes }, true, { protectLocalEdits: true })
                     }
 
                     if (Array.isArray(secondary.discoverFavorites)) {
@@ -956,7 +1098,7 @@ export const useSyncStore = create<SyncState>()(
                             // needs to know the load is partial and syncing is paused. The
                             // push gate below stays closed until a pull fully succeeds.
                             if (!isSilent) {
-                                toast({ variant: "destructive", title: "Data Load Incomplete", description: "Some cloud data failed to load and syncing is paused. Your cloud copy is safe — sign in again or press Sync to retry." })
+                                toast({ variant: "destructive", title: "Data Load Incomplete", description: "Some cloud data failed to load and syncing is paused. Your cloud copy is safe — sign in again or press Sync to retry.", href: "/settings" })
                             }
                         })
 
@@ -998,7 +1140,7 @@ export const useSyncStore = create<SyncState>()(
                             // Same contract as a deferred slice failure: warn instead of
                             // letting the earlier login flow imply the load completed.
                             if (!isSilent) {
-                                toast({ variant: "destructive", title: "Data Load Incomplete", description: "Your avatar could not be loaded from the cloud and syncing is paused. Your cloud copy is safe — sign in again or press Sync to retry." })
+                                toast({ variant: "destructive", title: "Data Load Incomplete", description: "Your avatar could not be loaded from the cloud and syncing is paused. Your cloud copy is safe — sign in again or press Sync to retry.", href: "/settings" })
                             }
                         }
                     }
@@ -1075,6 +1217,7 @@ export const useSyncStore = create<SyncState>()(
                             .then(changed => { if (changed && ownership.current()) get().syncToRemote(true) })
                             .catch(() => {})
                     }, 2500)
+
                 } catch (e) {
                     // Superseded failures must not retry, roll back, or notify the replacement session.
                     if (!ownership.current()) throw e
@@ -1082,7 +1225,7 @@ export const useSyncStore = create<SyncState>()(
                         try {
                             const restoreRes = await resilientFetch(`${apiPath}/sync/${id}/restore`, {
                                 method: 'POST',
-                                headers: { 'x-sync-password': await deriveSyncToken(password) },
+                                headers: { 'x-sync-password': password ? await deriveSyncToken(password) : await getSyncPasswordHeader({ id, password }) },
                                 timeout: 15000,
                             })
                             ownership.assert()
@@ -1155,7 +1298,8 @@ export const useSyncStore = create<SyncState>()(
 
                 syncRuntime.lastPushedHash = null
                 syncRuntime.lastPulledNotes = null
-                syncRuntime.pendingRetry = false
+                clearVaultSyncRuntime()
+                syncRuntime.serverCanonicalAddonsV2 = null
                 resetAccountsHydration()
                 // Invalidate in-flight work before resetting session state.
                 syncRuntime.pullSeq++
@@ -1163,8 +1307,10 @@ export const useSyncStore = create<SyncState>()(
                 syncRuntime.hydration = null
                 set({ pendingConflictAccountId: null })
                 if (syncRuntime.syncDebounceTimer) { clearTimeout(syncRuntime.syncDebounceTimer); syncRuntime.syncDebounceTimer = null }
+                syncRuntime.syncDebounceFirstAt = null
                 if (syncRuntime.onlineHandler) { window.removeEventListener('online', syncRuntime.onlineHandler); syncRuntime.onlineHandler = null }
                 if (syncRuntime.syncBC) { syncRuntime.syncBC.close(); syncRuntime.syncBC = null }
+                endSessionAuthKey()
                 clearSyncCredentialCaches()
                 import('@/lib/device-session').then(({ deactivateDeviceAuth }) => deactivateDeviceAuth()).catch(() => {})
                 import('@/lib/canonical-base').then(({ clearCanonicalBases }) => clearCanonicalBases()).catch(() => {})
@@ -1182,6 +1328,7 @@ export const useSyncStore = create<SyncState>()(
                     lastSyncedNotesCount: null,
                     lastAppliedAccountCount: null,
                     lastSyncedAccountIds: null,
+                    lastSyncedAccountIdsEtag: null,
                     lastAppliedAddonCount: null,
                     serverStremioCredentialedAccounts: null,
                     needsReauth: false
@@ -1236,6 +1383,40 @@ export const useSyncStore = create<SyncState>()(
                     return false
                 }
 
+                // A vault push is safe only after this identity's local vault has
+                // unlocked and the last certified pull has finished importing it.
+                // A newly registered account is the explicit empty-cloud exception.
+                let vaultState = useVaultStore.getState()
+                if (vaultState.isLocked && useAuthStore.getState().encryptionKey && !vaultState.error) {
+                    await vaultState.initialize(ownership)
+                    if (!pushCurrent()) return false
+                    vaultState = useVaultStore.getState()
+                }
+                const vaultIdentityMatches = syncRuntime.vaultImportAccount === auth.id
+                    && syncRuntime.vaultImportWorkspace === ownership.workspace
+                const vaultReady = !!useAuthStore.getState().encryptionKey
+                    && !vaultState.isLocked
+                    && !vaultState.loading
+                    && !vaultState.error
+                    && vaultIdentityMatches
+                    && (syncRuntime.vaultImportReady || syncRuntime.vaultCloudKnownEmpty)
+                if (!vaultReady) {
+                    syncRuntime.pendingRetry = true
+                    syncRuntime.pendingVaultRetry = true
+                    const reason = vaultState.error
+                        ? 'Sync paused: vault could not be unlocked, sign in again'
+                        : vaultState.isLocked
+                            ? 'Sync paused: vault is locked'
+                            : vaultState.loading
+                                ? 'Sync paused: vault is still loading'
+                                : !vaultIdentityMatches
+                                    ? 'Sync paused: vault identity is not current'
+                                    : 'Sync paused: vault pull is still applying'
+                    get().addLogEntry({ type: 'push', status: 'error', message: `${isAuto ? '' : 'Push skipped: '}${reason}.`, isAuto })
+                    trace('sync', 'push.guard-reject', { accountId: auth.id, reason: reason.replace(/^Sync paused: /, '') })
+                    return false
+                }
+
                 const { useWatchEventStore } = await import('@/store/watchEventStore')
                 if (!pushCurrent()) return false
                 if (!useWatchEventStore.getState().initialized) {
@@ -1265,13 +1446,12 @@ export const useSyncStore = create<SyncState>()(
                 }
 
                 // Server Protection: Strict Debounce check for auto-syncs
-                // Instead of dropping, we defer the sync so the *last* change always pushes
+                // Instead of dropping, we defer the sync so the *last* change always pushes.
+                // The window scales with the last measured envelope (SYNC-PERF #3) and the
+                // max-wait cap inside armSyncPushDebounce bounds the hold; explicit syncs
+                // (isAuto=false) push immediately, unchanged.
                 if (isAuto) {
-                    if (syncRuntime.syncDebounceTimer) clearTimeout(syncRuntime.syncDebounceTimer)
-                    syncRuntime.syncDebounceTimer = setTimeout(() => {
-                        syncRuntime.syncDebounceTimer = null
-                        get().syncToRemote(false, true)
-                    }, 1500)
+                    armSyncPushDebounce(syncRuntime, () => { get().syncToRemote(false, true) })
                     return false
                 }
 
@@ -1308,7 +1488,8 @@ export const useSyncStore = create<SyncState>()(
                     const salt = loadSalt()
                     const saltBase64 = salt ? btoa(String.fromCharCode(...salt)) : undefined
 
-                    const exportedAccounts = await useAccountStore.getState().exportAccountsForSync()
+                    const { exportAccountsForSyncWithLocked } = await import('@/store/account/accountImportExport')
+                    const { data: exportedAccounts, lockedAccounts } = await exportAccountsForSyncWithLocked()
                     ownership.assert()
                     const rawAddons = useAddonStore.getState().exportLibrary(true)
                     const addonCount = Object.keys(useAddonStore.getState().library).length
@@ -1367,7 +1548,11 @@ export const useSyncStore = create<SyncState>()(
                     const identityAvatarFallback = identityFallback.id === auth.id ? identityFallback.avatar : null
 
                     const watchExport = useWatchEventStore.getState().export()
-                    const avatarValue = auth.avatar ?? identityAvatarFallback ?? syncRuntime.lastPulledCloudAvatar ?? null
+                    const rawAvatarValue = auth.avatar ?? identityAvatarFallback ?? syncRuntime.lastPulledCloudAvatar ?? null
+                    // Hard ceiling: an oversized avatar data URI must not ride (or block) the push.
+                    const avatarExport = exportAvatarValue(rawAvatarValue)
+                    if (avatarExport.dropped) trace('sync', 'push.avatar-ceiling', { accountId: auth.id })
+                    const avatarValue = avatarExport.value
                     // Cloud-guard fallback: an empty local store with a known non-empty cloud
                     // set pushes the cloud set, so a wiped device can't erase the cloud notes.
                     const notesToPush = filterNotesByTrash(
@@ -1404,24 +1589,28 @@ export const useSyncStore = create<SyncState>()(
                         profiles: useProfileStore.getState().profiles,
                         settings: readSyncedSettings(),
                     }
+                    // What this push actually sends; an edit after this point must stay unsynced.
+                    const sentSettingsValues = snapshotSyncedSettingsValues(state.settings)
 
                     const { encryptSyncPayload } = await import('@/lib/crypto')
                     ownership.assert()
-                    const stringifiedState = JSON.stringify(state)
+                    const { full: stringifiedState, skipInput } = serializeStateForPush(state)
 
                     if (stringifiedState === '[object Object]') {
                         throw new Error('Sync corruption detected: State is not an object.')
                     }
 
-                    const payloadBytes = new TextEncoder().encode(stringifiedState).length
-                    if (payloadBytes > 100 * 1024 * 1024) {
+                    const payloadBytes = payloadBytesIfOver(stringifiedState, 100 * 1024 * 1024)
+                    if (payloadBytes !== null) {
                         const mb = (payloadBytes / 1024 / 1024).toFixed(1)
                         console.error(`[Sync] Payload is ${mb}MB - exceeds safe threshold (100MB). Aborting push.`)
                         throw new Error(`Sync payload too large (${mb}MB). Remove some accounts or data.`)
                     }
 
                     forceCanonicalRepublish = consumeForceFlag()
-                    const stateHash = await computeHash(stringifiedState)
+                    // Skip hash over the normalized state: volatile observation stamps
+                    // (accountStates lastSync, rule lastCheck) must not defeat it.
+                    const stateHash = await computeHash(skipInput)
                     ownership.assert()
                     if (!forceCanonicalRepublish && !forceFull && get().pendingConflictAccountId !== auth.id && syncRuntime.lastPushedHash !== null && stateHash === syncRuntime.lastPushedHash) {
                         trace('sync', 'push.skip-unchanged', { accountId: auth.id, isAuto })
@@ -1429,6 +1618,9 @@ export const useSyncStore = create<SyncState>()(
                             get().addLogEntry({ type: 'push', status: 'success', message: 'No local changes to push - checking cloud.', isAuto: false })
                             setTimeout(() => { if (pushCurrent()) get().syncFromRemote(true).catch(() => {}) }, 0)
                         }
+                        // The server already confirmed this exact state: any pending-push
+                        // marker for this workspace is delivered (Sol P1-SYNC-01).
+                        noteConfirmedPush(getActiveWorkspaceId())
                         return true
                     }
 
@@ -1484,57 +1676,101 @@ export const useSyncStore = create<SyncState>()(
 
                     const syncToken = sessionCred?.token ?? await deriveSyncToken(auth.password)
                     ownership.assert()
-                    const res = await resilientFetch(`${apiPath}/sync/${auth.id}`, {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'x-sync-password': syncToken
-                        },
-                        body: JSON.stringify({
-                            data: encryptedState,
-                            isEncrypted: true,
-                            compressed: isCompressed,
-                            syncSalt: syncSaltB64,
-                            syncedAt: get().lastSyncedAt,
-                            baseContentHash: get().lastSyncedCloudEtag ?? undefined,
-                            force: forcePush,
-                            // Hash of the logical state (pre-syncedAt); lets the server skip the
-                            // archive/rewrite/apiKeys churn when the content is byte-identical
-                            // to what it already holds, since the envelope hash is IV-random.
-                            contentHint: (forceCanonicalRepublish || forceFull) ? undefined : stateHash,
-                            apiKeys: useAccountStore.getState().accounts.reduce<Record<string, string>>((map, a) => {
-                                if (a.apiKey) map[a.id] = a.apiKey
-                                return map
-                            }, {}),
-                            canonicalAddons: canonicalPayload,
-                            emptiedHubs,
-                        })
+                    const hasCanonicalEntries = Object.keys(canonicalPayload).length > 0
+                    const canonicalV2Scope = capability.canonicalV2Scope(apiPath, auth.id)
+                    if (hasCanonicalEntries && capability.canonicalV2Decision(syncRuntime.serverCanonicalAddonsV2, canonicalV2Scope, Date.now()) === 'probe') {
+                        const probe = await probeServerCanonicalAddonsV2(apiPath)
+                        ownership.assert()
+                        syncRuntime.serverCanonicalAddonsV2 = capability.latchAfterProbe(syncRuntime.serverCanonicalAddonsV2, canonicalV2Scope, probe, Date.now())
+                    }
+                    const useCanonicalV2 = hasCanonicalEntries && capability.canonicalV2Decision(syncRuntime.serverCanonicalAddonsV2, canonicalV2Scope, Date.now()) === 'v2'
+                    const buildPushBody = async (canonicalV2: boolean, revision: { baseContentHash?: string; syncedAt?: string | null; contentHint?: string }) => JSON.stringify({
+                        data: encryptedState,
+                        isEncrypted: true,
+                        compressed: isCompressed,
+                        syncSalt: syncSaltB64,
+                        syncedAt: revision.syncedAt,
+                        baseContentHash: revision.baseContentHash,
+                        force: forcePush,
+                        // Hash of the logical state (pre-syncedAt); lets the server skip the
+                        // archive/rewrite/apiKeys churn when the content is byte-identical
+                        // to what it already holds, since the envelope hash is IV-random.
+                        contentHint: revision.contentHint,
+                        apiKeys: useAccountStore.getState().accounts.reduce<Record<string, string>>((map, a) => {
+                            if (a.apiKey) map[a.id] = a.apiKey
+                            return map
+                        }, {}),
+                        // The deduplicated, deflated form travels only when the server
+                        // advertised support; the legacy inline field is byte-identical
+                        // to what older servers and rolled-back tabs have always sent.
+                        ...(canonicalV2
+                            ? { canonicalAddonsV2: { version: 2, compressed: true, data: await compressSyncPayload(JSON.stringify(dedupeCanonicalAddons(canonicalPayload))) } }
+                            : { canonicalAddons: canonicalPayload }),
+                        emptiedHubs,
                     })
-                    if (!pushCurrent()) return false
+                    const sendPush = async (pushBody: string): Promise<Record<string, unknown> | null> => {
+                        if (!pushCurrent()) return null
+                        // Debounce sizing input: the wire size this push actually uploads.
+                        syncRuntime.lastPushedEnvelopeBytes = pushBody.length
+                        const res = await resilientFetch(`${apiPath}/sync/${auth.id}`, {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'x-sync-password': syncToken
+                            },
+                            body: pushBody,
+                            // Multi-MB envelopes need minutes, not the 10 s default, on a slow uplink.
+                            timeout: syncUploadTimeoutMs(pushBody.length),
+                            shouldRetry: pushCurrent,
+                        })
+                        if (!pushCurrent()) return null
 
-                    if (res.status === 401) {
-                        const profile = readIdentityProfile()
-                        set({ auth: { id: '', password: '', name: profile.name, avatar: profile.avatar, isAuthenticated: false }, isSyncing: false, isInitialSyncCompleted: false, needsReauth: false })
-                        clearSyncCredentialCaches()
-                        setActiveWorkspace(ANON_WORKSPACE_ID)
-                        const expiredOwnership = captureSyncOwnership()
-                        import('@/lib/device-session').then(({ deactivateDeviceAuth }) => {
-                            if (expiredOwnership.current() && !get().auth.isAuthenticated) deactivateDeviceAuth()
-                        }).catch(() => {})
-                        throw new Error('Sync session expired')
+                        if (res.status === 401) {
+                            const profile = readIdentityProfile()
+                            set({ auth: { id: '', password: '', name: profile.name, avatar: profile.avatar, isAuthenticated: false }, isSyncing: false, isInitialSyncCompleted: false, needsReauth: false })
+                            clearSyncCredentialCaches()
+                            setActiveWorkspace(ANON_WORKSPACE_ID)
+                            const expiredOwnership = captureSyncOwnership()
+                            import('@/lib/device-session').then(({ deactivateDeviceAuth }) => {
+                                if (expiredOwnership.current() && !get().auth.isAuthenticated) deactivateDeviceAuth()
+                            }).catch(() => {})
+                            throw new Error('Sync session expired')
+                        }
+
+                        if (res.status === 413) {
+                            throw new Error('Sync data was too large for the server to accept (413). If AIOManager sits behind nginx, raise client_max_body_size in its config. Your data is safe locally and will push once the limit is raised.')
+                        }
+
+                        if (!res.ok) {
+                            const errorData = await res.text().then(t => { try { return JSON.parse(t) } catch { return {} } }).catch(() => ({}))
+                            throw new Error(errorData.message || `Server Error: ${res.status}`)
+                        }
+
+                        const parsed = await res.text().then(t => { try { return JSON.parse(t) } catch { return {} } })
+                        if (!pushCurrent()) return null
+                        return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {}
                     }
 
-                    if (res.status === 413) {
-                        throw new Error('Sync data was too large for the server to accept (413). If AIOManager sits behind nginx, raise client_max_body_size in its config. Your data is safe locally and will push once the limit is raised.')
+                    let resData = await sendPush(await buildPushBody(useCanonicalV2, {
+                        syncedAt: get().lastSyncedAt,
+                        baseContentHash: get().lastSyncedCloudEtag ?? undefined,
+                        contentHint: (forceCanonicalRepublish || forceFull) ? undefined : stateHash,
+                    }))
+                    if (!resData) return false
+                    if (capability.canonicalV2PushOutcome(useCanonicalV2, resData) === 'retry-legacy') {
+                        // The blob landed but the server ignored the V2 canonical field (a
+                        // rollback or a server that predates the acknowledgment). Hold
+                        // legacy-only for this scope and resend inline on top of the blob
+                        // it just stored, without the content hint so the unchanged-content
+                        // skip cannot suppress the canonical write.
+                        syncRuntime.serverCanonicalAddonsV2 = capability.latchAfterMissingAck(canonicalV2Scope, Date.now())
+                        trace('sync', 'push.canonical-v2-unacknowledged', { accountId: auth.id })
+                        resData = await sendPush(await buildPushBody(false, {
+                            syncedAt: typeof resData.syncedAt === 'string' ? resData.syncedAt : get().lastSyncedAt,
+                            baseContentHash: typeof resData.contentHash === 'string' ? resData.contentHash : get().lastSyncedCloudEtag ?? undefined,
+                        }))
+                        if (!resData) return false
                     }
-
-                    if (!res.ok) {
-                        const errorData = await res.text().then(t => { try { return JSON.parse(t) } catch { return {} } }).catch(() => ({}))
-                        throw new Error(errorData.message || `Server Error: ${res.status}`)
-                    }
-
-                    const resData = await res.text().then(t => { try { return JSON.parse(t) } catch { return {} } })
-                    if (!pushCurrent()) return false
 
                     if (resData.conflict) {
                         if (import.meta.env.DEV) console.log('[Sync] Server reported conflict. Triggering pull.')
@@ -1542,6 +1778,7 @@ export const useSyncStore = create<SyncState>()(
                         import('@/hooks/use-toast').then(({ toast }) => {
                             if (!pushCurrent()) return
                             toast({
+                                id: 'cloud-changed',
                                 variant: 'warning',
                                 title: 'Cloud changed',
                                 description: 'The cloud copy changed before this save completed. Pulling the latest state and preserving your unsaved changes.',
@@ -1560,12 +1797,17 @@ export const useSyncStore = create<SyncState>()(
                     if (!pushCurrent()) return false
                     syncRuntime.lastPushedHash = stateHash
                     syncRuntime.lastSyncedAccountCount = accountCount
+                    // The pushed settings are the cloud copy now: local edits stop counting as unsynced.
+                    markSyncedSettingsPushed(sentSettingsValues)
                     // Advance confirmed notes unless a purge changed the fallback during this push.
                     if (syncRuntime.lastPulledNotes === notesBaseline && syncRuntime.lastPulledNotesTrash === notesTrashBaseline) {
                         syncRuntime.lastPulledNotes = notesToPush
                         syncRuntime.lastPulledNotesTrash = mergedNotesTrash
                     }
-                    set({ lastSyncedAccountIds: (exportedAccounts.accounts as { id: string }[]).map(a => a.id) })
+                    set({
+                        lastSyncedAccountIds: (exportedAccounts.accounts as { id: string }[]).map(a => a.id),
+                        lastSyncedAccountIdsEtag: typeof resData.contentHash === 'string' ? resData.contentHash : null,
+                    })
                     if (typeof resData.contentHash === 'string') {
                         set({ lastSyncedCloudEtag: resData.contentHash })
                     }
@@ -1589,7 +1831,29 @@ export const useSyncStore = create<SyncState>()(
                     // server confirmed it received," never "what we hoped to send." If the
                     // push had failed, leaving the base stale would make the next merge
                     // mistake a just-deleted addon for an inbound add and resurrect it.
-                    canonicalBase?.setCanonicalBases(canonicalPayload)
+                    // Receipts make that per hub: a rejected canonical (shrink guard,
+                    // other workspace) keeps its old base, and the rejected snapshot is
+                    // not retried; it rides later pushes unchanged and the server
+                    // re-evaluates its guards with no extra writes. Receipt-less replies
+                    // (older servers) keep confirming every entry.
+                    const canonicalReceipts = resData.canonical
+                    let rejectedHubs: string[] = []
+                    if (canonicalBase) {
+                        // Server-reported per-hub stored-plaintext hashes ride the base so
+                        // the next reconcile can skip hubs the server still holds exactly
+                        // as pushed.
+                        const canonicalVersions = resData.canonicalVersions && typeof resData.canonicalVersions === 'object'
+                            ? resData.canonicalVersions as Record<string, unknown>
+                            : null
+                        const canonicalEntries: Record<string, import('@/lib/canonical-base').CanonicalBaseEntry> = {}
+                        for (const [hubId, addons] of Object.entries(canonicalPayload)) {
+                            const hash = canonicalVersions?.[hubId]
+                            canonicalEntries[hubId] = typeof hash === 'string' && hash ? { addons, hash } : { addons }
+                        }
+                        canonicalBase.setCanonicalBases(canonicalBase.confirmedCanonicalEntries(canonicalEntries, canonicalReceipts))
+                        rejectedHubs = canonicalBase.rejectedCanonicalEntries(canonicalEntries, canonicalReceipts)
+                    }
+                    if (rejectedHubs.length > 0) trace('sync', 'push.canonical-rejected', { accountId: auth.id, hubs: rejectedHubs.join(',') })
 
                     if (get().pendingConflictAccountId === auth.id) set({ pendingConflictAccountId: null })
                     set({ lastSyncedAt: readServerSyncTimestamp(resData.syncedAt) ?? get().lastSyncedAt, needsReauth: false, lastAppliedAccountCount: accountCount, lastAppliedAddonCount: addonCount, lastSyncedNotesCount: notesToPush.length })
@@ -1597,12 +1861,22 @@ export const useSyncStore = create<SyncState>()(
                     get().addLogEntry({
                         type: 'push',
                         status: 'success',
-                        message: 'Sync successful',
+                        // Rejected hubs ride the same success entry the locked-account
+                        // note uses; no separate surface exists for per-hub outcomes.
+                        message: [
+                            lockedAccounts.length > 0
+                                ? `Sync successful. Sign-in needed on this device: ${lockedAccounts.map(a => a.name).join(', ')}`
+                                : 'Sync successful',
+                            rejectedHubs.length > 0 ? `Cloud addon list not saved for: ${rejectedHubs.join(', ')}.` : '',
+                        ].filter(Boolean).join(' '),
                         isAuto
                     })
-                    trace('sync', 'push.success', { accountId: auth.id, isAuto, bytes: payloadBytes, compressed: isCompressed, timing: Date.now() - pushStart })
+                    trace('sync', 'push.success', { accountId: auth.id, isAuto, bytes: new TextEncoder().encode(stringifiedState).length, compressed: isCompressed, timing: Date.now() - pushStart })
                     syncRuntime.pendingRetry = false
+                    syncRuntime.pendingVaultRetry = false
                     resetRepublishAttempts()
+                    // Confirmed delivery retires any pending-push marker for this workspace.
+                    noteConfirmedPush(getActiveWorkspaceId())
 
                     try {
                         const bc = new BroadcastChannel('aio-sync')
@@ -1612,7 +1886,7 @@ export const useSyncStore = create<SyncState>()(
                     return true
                 } catch (e) {
                     if (!pushCurrent()) return false
-                    const message = (e as Error).message
+                    const message = pushErrorMessage(e)
                     if (import.meta.env.DEV) console.error("Sync error:", apiPath, e)
                     if (isAuto) syncRuntime.pendingRetry = true
                     get().addLogEntry({
@@ -1688,7 +1962,8 @@ export const useSyncStore = create<SyncState>()(
 
                 try {
                     const res = await resilientFetch(`${apiPath}/sync/${auth.id}`, {
-                        headers: { 'x-sync-password': sessionCred?.token ?? await deriveSyncToken(auth.password) }
+                        headers: { 'x-sync-password': sessionCred?.token ?? await deriveSyncToken(auth.password) },
+                        timeout: SYNC_PULL_TIMEOUT_MS,
                     })
 
                     // Discard a mirror response after its session ends.
@@ -1740,6 +2015,8 @@ export const useSyncStore = create<SyncState>()(
                     applicationStarted = true
                     fence()
                     set({ isInitialSyncCompleted: false, lastSyncedCloudEtag: null })
+                    syncRuntime.vaultImportReady = false
+                    syncRuntime.vaultCloudKnownEmpty = false
                     syncRuntime.hydration = { seq: mirrorToken, id: auth.id, status: 'pending', kind: 'mirror' }
 
                     // Restore deferred avatar and watch blobs as part of the mirror.
@@ -1796,11 +2073,15 @@ export const useSyncStore = create<SyncState>()(
 
                     if (data.accounts !== undefined) {
                         fence()
+                        // Import can remap a cloud account onto a matching local id, so the cleanup
+                        // baseline is the blob's own ids, never the merged local list.
+                        const blobAccounts = Array.isArray(data.accounts) ? data.accounts : (data.accounts as Record<string, unknown> | null)?.accounts
+                        if (!Array.isArray(blobAccounts)) throw new Error('Cloud accounts must be an array')
+                        const ids = blobAccounts.map(a => (a as { id: string }).id)
                         await useAccountStore.getState().importAccounts(data, true, 'mirror', undefined, ownership, 'restore')
                         fence()
-                        const ids = useAccountStore.getState().accounts.map(a => a.id)
                         syncRuntime.lastSyncedAccountCount = ids.length
-                        set({ lastSyncedAccountIds: ids })
+                        set({ lastSyncedAccountIds: ids, lastSyncedAccountIdsEtag: responseEtag ?? null })
                     } else {
                         throw new Error('Cloud data is missing accounts; nothing was replaced')
                     }
@@ -1834,7 +2115,7 @@ export const useSyncStore = create<SyncState>()(
                     }
                     if (data.settings) {
                         fence()
-                        applySyncedSettings(data.settings as Record<string, unknown>, true)
+                        applySyncedSettings(data.settings as Record<string, unknown>, true, { protectLocalEdits: true })
                     }
                     if (data.notes && Array.isArray(data.notes)) {
                         fence()
@@ -1844,13 +2125,20 @@ export const useSyncStore = create<SyncState>()(
                         syncRuntime.lastPulledNotes = data.notes as import('./notesStore').Note[]
                         set({ lastSyncedNotesCount: data.notes.length })
                     }
-                    if (Array.isArray(data.vault) || Array.isArray(data.vaultTombstones)) {
+                    if (Array.isArray(data.vault)) {
+                        const tombstones = (Array.isArray(data.vaultTombstones) ? data.vaultTombstones : []) as import('./vaultStore').VaultTombstone[]
                         fence()
                         await useVaultStore.getState().initialize(ownership)
-                        // Fence marker publication after initialization.
                         fence()
-                        syncRuntime.lastPulledVaultTombstones = (data.vaultTombstones || []) as import('./vaultStore').VaultTombstone[]
-                        await useVaultStore.getState().importVault((data.vault || []) as import('@/types/vault').VaultKey[], (data.vaultTombstones || []) as import('./vaultStore').VaultTombstone[], ownership)
+                        syncRuntime.lastPulledVaultTombstones = tombstones
+                        await useVaultStore.getState().importVault(data.vault as import('@/types/vault').VaultKey[], tombstones, ownership)
+                        fence()
+                        syncRuntime.vaultImportAccount = auth.id
+                        syncRuntime.vaultImportWorkspace = ownership.workspace
+                        syncRuntime.vaultCloudKnownEmpty = data.vault.length === 0 && tombstones.length === 0
+                        syncRuntime.vaultImportReady = true
+                    } else {
+                        mirrorIncomplete.push('cloud vault')
                     }
                     fence()
                     if (Array.isArray(secondary.watchEvents)) {
@@ -1861,9 +2149,7 @@ export const useSyncStore = create<SyncState>()(
                         // Preserve previous deletion markers if the watch blob is unreadable.
                         if (!watchBlobBroken) syncRuntime.lastPulledDeletedWatchEvents = remoteDeleted
                         const mergedDeleted = mergeDeletedEventMaps(local.deletedEventKeys, remoteDeleted)
-                        const merged = new Map<string, Record<string, unknown>>()
-                        ;[...(secondary.watchEvents as Record<string, unknown>[]), ...local.events as unknown as Record<string, unknown>[]].forEach(e => merged.set(e.id as string, e))
-                        const mergedEvents = Array.from(merged.values()).sort((a, b) => (b.event_ts as number) - (a.event_ts as number))
+                        const mergedEvents = mergeWatchEventsById([...(secondary.watchEvents as Record<string, unknown>[]), ...local.events as unknown as Record<string, unknown>[]]).sort((a, b) => (b.event_ts as number) - (a.event_ts as number))
                         const mergedSnapshot = { ...((secondary.watchSnapshot || {}) as Record<string, unknown>), ...local.snapshot }
                         const remoteRollups = (secondary.watchEventRollups && typeof secondary.watchEventRollups === 'object')
                             ? secondary.watchEventRollups as import('@/lib/watch-event-rollups').EventRollups
@@ -1872,7 +2158,7 @@ export const useSyncStore = create<SyncState>()(
                     }
                     fence()
                     if (Array.isArray(data.customThemes) && data.customThemes.length > 0) {
-                        applySyncedSettings({ customThemes: data.customThemes }, true)
+                        applySyncedSettings({ customThemes: data.customThemes }, true, { protectLocalEdits: true })
                     }
                     if (Array.isArray(data.discoverFavorites)) {
                         try { localStorage.setItem('aio-discover-favorites', JSON.stringify(data.discoverFavorites)) } catch {}
@@ -1897,6 +2183,8 @@ export const useSyncStore = create<SyncState>()(
                     // Incomplete mirrors keep pushes disabled and require a full refresh.
                     const recordOurs = syncRuntime.hydration?.seq === mirrorToken
                     if (mirrorIncomplete.length > 0) {
+                        syncRuntime.vaultImportReady = false
+                        syncRuntime.vaultCloudKnownEmpty = false
                         if (recordOurs) syncRuntime.hydration = { seq: mirrorToken, id: auth.id, status: 'failed', kind: 'mirror' }
                         get().addLogEntry({
                             type: 'force-mirror',
@@ -1953,7 +2241,7 @@ export const useSyncStore = create<SyncState>()(
                 try {
                     const res = await resilientFetch(`${apiPath}/sync/${auth.id}`, {
                         method: 'DELETE',
-                        headers: { 'x-sync-password': getSessionSyncCredential(auth.id)?.token ?? await deriveSyncToken(auth.password) }
+                        headers: { 'x-sync-password': await getSyncPasswordHeader(auth) }
                     })
 
                     if (!res.ok) throw new Error("Failed to delete account from server")
@@ -1967,6 +2255,7 @@ export const useSyncStore = create<SyncState>()(
 
             reset: () => {
                 resetAccountsHydration()
+                clearVaultSyncRuntime()
                 syncRuntime.pullSeq++
                 syncRuntime.adoptedSeq = null
                 syncRuntime.hydration = null
@@ -1985,6 +2274,7 @@ export const useSyncStore = create<SyncState>()(
                     lastSyncedNotesCount: null,
                     lastAppliedAccountCount: null,
                     lastSyncedAccountIds: null,
+                    lastSyncedAccountIdsEtag: null,
                     lastAppliedAddonCount: null,
                     serverStremioCredentialedAccounts: null,
                     needsReauth: false
@@ -2014,6 +2304,7 @@ export const useSyncStore = create<SyncState>()(
                 lastSyncedNotesCount: state.lastSyncedNotesCount,
                 lastAppliedAccountCount: state.lastAppliedAccountCount,
                 lastSyncedAccountIds: state.lastSyncedAccountIds,
+                lastSyncedAccountIdsEtag: state.lastSyncedAccountIdsEtag,
                 lastAppliedAddonCount: state.lastAppliedAddonCount,
                 serverStremioCredentialedAccounts: state.serverStremioCredentialedAccounts,
             }),
@@ -2027,6 +2318,34 @@ export const useSyncStore = create<SyncState>()(
         }
     )
 )
+
+// Retry a rejected push once both the session and its vault are ready.
+let vaultRetryScheduled = false
+function retryPendingVaultPush() {
+    if (!syncRuntime.pendingVaultRetry || vaultRetryScheduled) return
+    const sync = useSyncStore.getState()
+    const vault = useVaultStore.getState()
+    if (!sync.auth.isAuthenticated || sync.isSyncing || !sync.isInitialSyncCompleted
+        || !useAuthStore.getState().encryptionKey || vault.isLocked || vault.loading || vault.error
+        || !syncRuntime.vaultImportReady || syncRuntime.vaultImportAccount !== sync.auth.id
+        || syncRuntime.vaultImportWorkspace !== getActiveWorkspaceId()) return
+    vaultRetryScheduled = true
+    setTimeout(() => {
+        vaultRetryScheduled = false
+        const current = useSyncStore.getState()
+        const currentVault = useVaultStore.getState()
+        if (!syncRuntime.pendingVaultRetry || current.isSyncing || !current.isInitialSyncCompleted
+            || !current.auth.isAuthenticated || current.auth.id !== sync.auth.id
+            || !useAuthStore.getState().encryptionKey || currentVault.isLocked || currentVault.loading || currentVault.error
+            || !syncRuntime.vaultImportReady || syncRuntime.vaultImportAccount !== current.auth.id
+            || syncRuntime.vaultImportWorkspace !== getActiveWorkspaceId()) return
+        syncRuntime.pendingVaultRetry = false
+        syncRuntime.pendingRetry = true
+        current.syncToRemote(true).catch(() => {})
+    }, 0)
+}
+useVaultStore.subscribe(retryPendingVaultPush)
+useSyncStore.subscribe(retryPendingVaultPush)
 
 if (typeof window !== 'undefined') {
     // Migration: stop storing the raw password (pre-remembered-device sessions).
@@ -2042,6 +2361,42 @@ if (typeof window !== 'undefined') {
         }
     }
     window.addEventListener('online', syncRuntime.onlineHandler)
+
+    // A hidden/closing page must not drop a deferred change. The async push may still
+    // complete, but iOS can suspend the page before it reaches the server, so the hide
+    // path also writes a durable pending-push marker (workspace id + timestamp only) and
+    // the next valid session retries one normal push (Sol P1-SYNC-01). The local account
+    // persist flush rides the same events in accountStore.
+    const flushPendingPushForHide = () => {
+        const flushed = flushSyncPushDebounce(syncRuntime, () => { useSyncStore.getState().syncToRemote(false, true).catch(() => {}) })
+        const inFlight = useSyncStore.getState().isSyncing
+        if (flushed || inFlight) writePendingPushMarker(getActiveWorkspaceId())
+    }
+    window.addEventListener('pagehide', flushPendingPushForHide)
+    window.addEventListener('beforeunload', flushPendingPushForHide)
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') flushPendingPushForHide()
+    })
+
+    // Boot retry: once a session is valid again (signed in, initial sync applied, no
+    // re-auth pending, nothing in flight), a due marker for this workspace runs one
+    // normal push. Marker and confirmed state are per workspace, so only the active
+    // workspace's entry is compared here. The confirmed response clears it; one
+    // attempt per marker per boot, and a different workspace's marker is never
+    // pushed from here.
+    const retryPendingPushIfDue = () => {
+        const state = useSyncStore.getState()
+        if (!state.auth.isAuthenticated || !state.isInitialSyncCompleted || state.needsReauth || state.isSyncing) return
+        const marker = readPendingPushMarker(getActiveWorkspaceId())
+        if (!marker || !pendingPushDue(marker, { workspaceId: getActiveWorkspaceId(), lastConfirmedPushAt: readLastConfirmedPushAt(getActiveWorkspaceId()) })) return
+        const attemptKey = `${marker.workspaceId}:${marker.markedAt}`
+        if (syncRuntime.pendingPushMarkerAttemptKey === attemptKey) return
+        syncRuntime.pendingPushMarkerAttemptKey = attemptKey
+        trace('sync', 'push.pending-marker-retry', { accountId: state.auth.id, workspaceId: marker.workspaceId, markedAt: marker.markedAt })
+        state.syncToRemote(false, true).catch(() => {})
+    }
+    useSyncStore.subscribe(retryPendingPushIfDue)
+    retryPendingPushIfDue()
 
     try {
         syncRuntime.syncBC = new BroadcastChannel('aio-sync')

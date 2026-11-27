@@ -1,4 +1,4 @@
-import type { WatchMediaType, WatchStateRecord } from './types.ts'
+import type { MigrationRow, WatchMediaType, WatchStateRecord } from './types.ts'
 
 export function canonicalWatchIdentity(type: WatchMediaType, providerId: string, season?: number, episode?: number): string | null {
     const match = providerId.match(/^(?:(imdb):)?(tt\d{5,})$/) || providerId.match(/^(tmdb|tvdb):(\d+)$/)
@@ -49,9 +49,11 @@ export function hasSavedWatchState(record: WatchStateRecord): boolean {
     return record.unmodified !== true || record.watched !== false || record.positionMs !== 0 || record.playedAt !== null || record.playCount !== 0
 }
 
-export function matchesWatchPatch(record: WatchStateRecord, patch: { watched?: true; positionMs?: number }): boolean {
+export function matchesWatchPatch(record: WatchStateRecord, patch: { watched?: true; positionMs?: number; rating?: number; favorite?: true }): boolean {
     return (patch.watched === undefined || record.watched === patch.watched)
         && (patch.positionMs === undefined || record.positionMs === patch.positionMs)
+        && (patch.rating === undefined || record.rating === patch.rating)
+        && (patch.favorite === undefined || record.favorite === true)
 }
 
 export function formatWatchPosition(value: number): string {
@@ -71,4 +73,8 @@ export function watchRecordSubtitle(record: WatchStateRecord): string {
     const episodeTitle = record.episodeTitle || (record.seriesTitle && record.title !== record.seriesTitle ? record.title : '')
     const coordinates = `Season ${record.season ?? '?'} · Episode ${record.episode ?? '?'}`
     return episodeTitle && episodeTitle !== watchRecordTitle(record) ? `${episodeTitle} · ${coordinates}` : coordinates
+}
+
+export function undatedRowCount(rows: readonly MigrationRow[], selected?: ReadonlySet<string>): number {
+    return rows.filter(row => row.undated === true && row.status === 'ready' && (selected === undefined || selected.has(row.id))).length
 }

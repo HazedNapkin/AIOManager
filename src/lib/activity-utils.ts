@@ -3,7 +3,8 @@ import { Account } from '@/types/account'
 import type { HistoryEntry } from '@/hooks/useWatchHistory'
 import { getAccountEmail } from '@/store/accountStore'
 import { sanitizePosterUrl } from '@/lib/utils'
-import { parseCinemetaGenres, fetchCinemetaDetail } from './cinemeta-cache.ts'
+import { fetchCinemetaSlim } from './cinemeta-cache.ts'
+import { nuvioSourceTime } from './nuvio-time.ts'
 import {
     isSavedOnlySeriesRow,
     isFlaggedOnlyMovieRow,
@@ -12,9 +13,12 @@ import {
     summarizeSavedEpisodes,
     formatSavedEpisodeRanges,
 } from './imported-watch-state.ts'
+import { getWatchTimestamp, isPlausibleWatchMs, isResumeDismissal, MIN_PLAUSIBLE_WATCH_MS } from './watch-time.ts'
 
 export { sanitizePosterUrl }
 export { isSavedOnlySeriesRow, isFlaggedOnlyMovieRow, isDatelessSavedWatchState, resolveWatchBadgePct, summarizeSavedEpisodes, formatSavedEpisodeRanges }
+export { getWatchTimestamp, isPlausibleWatchMs, isResumeDismissal, MIN_PLAUSIBLE_WATCH_MS }
+export type { ResumeDismissalPrior } from './watch-time.ts'
 
 /**
  * Stable per-connection scope key for watch attribution: a secondary Stremio login's
@@ -25,6 +29,36 @@ export { isSavedOnlySeriesRow, isFlaggedOnlyMovieRow, isDatelessSavedWatchState,
  */
 export function watchContextKey(accountId: string, sourceConnectionId?: string): string {
     return sourceConnectionId ? `${accountId}::${sourceConnectionId}` : accountId
+}
+
+const canonicalByAccounts = new WeakMap<object, Map<string, string | undefined>>()
+
+/** Canonical native Stremio login per account; its rows share the bare account scope. */
+export function canonicalStremioConnections(accounts: ReadonlyArray<Pick<Account, 'id' | 'connections' | 'primaryConnectionId'>>): Map<string, string | undefined> {
+    const cached = canonicalByAccounts.get(accounts)
+    if (cached) return cached
+    const canonical = new Map<string, string | undefined>()
+    for (const account of accounts) {
+        const native = (account.connections || []).filter(c => c.platform === 'stremio' && (c.connectionType == null || c.connectionType === 'native'))
+        canonical.set(account.id, native.find(c => c.id === account.primaryConnectionId)?.id ?? native[0]?.id)
+    }
+    canonicalByAccounts.set(accounts, canonical)
+    return canonical
+}
+
+/**
+ * Scope of a cumulative counter such as overallTimeWatched: one per account, platform,
+ * login and title, so different viewers of the same title never offset each other.
+ */
+export function cumulativeWatchKey(
+    item: Pick<ActivityItem, 'accountId' | 'source' | 'sourceConnectionId' | 'itemId'>,
+    canonical?: ReadonlyMap<string, string | undefined>
+): string {
+    const source = item.source || 'stremio'
+    const connection = item.sourceConnectionId && !(source === 'stremio' && canonical?.get(item.accountId) === item.sourceConnectionId)
+        ? item.sourceConnectionId
+        : ''
+    return `${item.accountId}|${source}|${connection}|${item.itemId}`
 }
 
 /**
@@ -109,26 +143,6 @@ export function getUniqueItemId(item: LibraryItem): string {
     return baseId
 }
 
-export function getWatchTimestamp(item: LibraryItem): Date {
-    const times: number[] = []
-    if (item.state?.lastWatched) {
-        const d = new Date(item.state.lastWatched)
-        if (!isNaN(d.getTime())) times.push(d.getTime())
-    }
-    if (item._mtime) {
-        const d = new Date(item._mtime)
-        if (!isNaN(d.getTime())) times.push(d.getTime())
-    }
-    const now = Date.now()
-
-    // This protects against Stremio sending bad timestamps (e.g. 12h future)
-    // which would otherwise be clamped to "now" and appear as "Just now"
-    const validTimes = times.filter(t => t <= now + 5 * 60 * 1000)
-
-    const maxTime = validTimes.length > 0 ? Math.max(...validTimes) : now
-
-    return new Date(Math.min(maxTime, now))
-}
 
 export function getSeasonEpisode(item: LibraryItem): { season?: number; episode?: number } {
     if ((item.type !== 'series' && item.type !== 'anime' && item.type !== 'episode') || !item.state?.video_id) {
@@ -183,6 +197,24 @@ export function getLocalDayKey(timestamp: number): string {
     return `${date.getFullYear()}-${month}-${day}`
 }
 
+/**
+ * Per-identity replay proof that releases an Activity tombstone (Sol R1 F4): the
+ * episode's OWN resume position moved from a known baseline after the delete. A
+ * lastWatched-only advance (Stremio bumps it when other episodes are marked watched)
+ * or any mark change never releases it, and an unknown baseline is never evidence.
+ * Used by the event differencer's tombstone gates.
+ */
+export function tombstoneReplayProven(args: {
+    deletedAt: number | undefined
+    offset: number
+    priorOffset?: number
+    lastWatched: number
+}): boolean {
+    if (args.deletedAt === undefined) return false
+    if (args.priorOffset === undefined) return false
+    return args.offset > 0 && args.offset !== args.priorOffset && args.lastWatched > args.deletedAt
+}
+
 export function getEpisodeIdentity(
     itemId: string,
     videoId: string | undefined,
@@ -211,7 +243,7 @@ export function getEpisodeIdentity(
 export function parseStremioDate(dateStr: string | undefined): Date | undefined {
     if (!dateStr) return undefined
     const d = new Date(dateStr)
-    if (isNaN(d.getTime())) return undefined
+    if (isNaN(d.getTime()) || d.getTime() < MIN_PLAUSIBLE_WATCH_MS) return undefined
     return d.getTime() > Date.now() + 5 * 60 * 1000 ? new Date() : d
 }
 
@@ -287,7 +319,7 @@ interface NuvioWatchedItem {
     title?: string
     season?: number | null
     episode?: number | null
-    watched_at?: number
+    watched_at?: number | string
 }
 
 interface NuvioProgressItem {
@@ -300,17 +332,37 @@ interface NuvioProgressItem {
     duration?: number
     /** Explicit percentage-only progress from providers without an elapsed time/runtime. */
     progressPercent?: number
-    last_watched?: number
+    last_watched?: number | string
 }
 
-async function resolveCinemeta(imdbId: string, type?: string): Promise<{ name: string; poster: string; genres: string[] }> {
-    const meta = await fetchCinemetaDetail(imdbId, type)
-    if (!meta) return { name: '', poster: '', genres: [] }
-    return {
-        name: meta.name || '',
-        poster: sanitizePosterUrl(meta.poster) || '',
-        genres: parseCinemetaGenres(meta),
-    }
+export interface CinemetaResolution {
+    name: string
+    poster: string
+    genres: string[]
+}
+
+/** Per-run share of one Cinemeta lookup: the many episode rows of a series resolve once. */
+export type CinemetaMemo = Map<string, Promise<CinemetaResolution>>
+
+export function createCinemetaMemo(): CinemetaMemo {
+    return new Map()
+}
+
+async function resolveCinemeta(imdbId: string, type?: string, memo?: CinemetaMemo): Promise<CinemetaResolution> {
+    const memoKey = `${type || ''}|${imdbId}`
+    const shared = memo?.get(memoKey)
+    if (shared) return shared
+    const task = (async (): Promise<CinemetaResolution> => {
+        const slim = await fetchCinemetaSlim(imdbId, type)
+        if (!slim) return { name: '', poster: '', genres: [] }
+        return {
+            name: slim.name,
+            poster: sanitizePosterUrl(slim.poster) || '',
+            genres: slim.genres ?? [],
+        }
+    })()
+    memo?.set(memoKey, task)
+    return task
 }
 
 function nuvioUniqueId(contentId: string, season?: number | null, episode?: number | null): string {
@@ -335,7 +387,7 @@ function accountActivityMeta(account: Account, accounts: Account[]) {
     }
 }
 
-export async function transformNuvioWatchedItemToActivityItem(row: NuvioWatchedItem, account: Account, accounts: Account[], options?: { connectionId?: string }): Promise<ActivityItem> {
+export async function transformNuvioWatchedItemToActivityItem(row: NuvioWatchedItem, account: Account, accounts: Account[], options?: { connectionId?: string; cinemetaMemo?: CinemetaMemo }): Promise<ActivityItem> {
     const uniqueItemId = nuvioUniqueId(row.content_id, row.season, row.episode)
     const meta = accountActivityMeta(account, accounts)
     // Undated rows must not borrow the sync time as a fake watch date: during a
@@ -343,10 +395,10 @@ export async function transformNuvioWatchedItemToActivityItem(row: NuvioWatchedI
     // chain into one giant fake binge session. Observation time still orders the
     // row in lists, but the backfill marker excludes it from time-based stats,
     // exactly like Stremio bitfield recoveries.
-    const watchedAtMs = Number(row.watched_at)
-    const undated = !(watchedAtMs > 0)
+    const watchedAtMs = nuvioSourceTime(row.watched_at)
+    const undated = watchedAtMs === null
     const watchedAt = undated ? Date.now() : watchedAtMs
-    const resolved = await resolveCinemeta(row.content_id, row.content_type)
+    const resolved = await resolveCinemeta(row.content_id, row.content_type, options?.cinemetaMemo)
     let name: string
     if (row.episode != null && resolved.name.trim()) {
         name = resolved.name
@@ -387,7 +439,7 @@ export async function transformNuvioWatchedItemToActivityItem(row: NuvioWatchedI
 
 // Progress rows carry no title (only watched rows do), so the caller can pass a title resolved
 // from the watched-items list for the same content_id to avoid showing a raw id as the name.
-export async function transformNuvioProgressToActivityItem(row: NuvioProgressItem, account: Account, accounts: Account[], titleHint?: string, options?: { connectionId?: string }): Promise<ActivityItem> {
+export async function transformNuvioProgressToActivityItem(row: NuvioProgressItem, account: Account, accounts: Account[], titleHint?: string, options?: { connectionId?: string; cinemetaMemo?: CinemetaMemo }): Promise<ActivityItem> {
     const uniqueItemId = row.video_id || nuvioUniqueId(row.content_id, row.season, row.episode)
     const meta = accountActivityMeta(account, accounts)
     const percentOnly = row.progressPercent !== undefined
@@ -399,10 +451,10 @@ export async function transformNuvioProgressToActivityItem(row: NuvioProgressIte
     // Same undated rule as watched rows: no real last_watched means the timestamp
     // is the sync observation, not a watch date; mark it so binge/session stats
     // and other time-based metrics exclude it.
-    const lastWatchedMs = Number(row.last_watched)
-    const undated = !(lastWatchedMs > 0)
+    const lastWatchedMs = nuvioSourceTime(row.last_watched)
+    const undated = lastWatchedMs === null
     const lastWatched = undated ? Date.now() : lastWatchedMs
-    const resolved = await resolveCinemeta(row.content_id, row.content_type)
+    const resolved = await resolveCinemeta(row.content_id, row.content_type, options?.cinemetaMemo)
     let name: string
     if (row.episode != null && resolved.name.trim()) {
         name = resolved.name
@@ -438,6 +490,29 @@ export async function transformNuvioProgressToActivityItem(row: NuvioProgressIte
     }
 }
 
+export interface ActivityRowsMemo {
+    source: ReadonlyArray<HistoryEntry>
+    items: ActivityItem[]
+}
+
+/** historyEntryToActivityItem over a history, reusing the previous row wherever the same entry sits at the same index. */
+export function mapHistoryRows(history: ReadonlyArray<HistoryEntry>, previous: ActivityRowsMemo | null): ActivityRowsMemo {
+    if (previous?.source === history) return previous
+    const prevSource = previous?.source
+    const prevItems = previous?.items
+    let same = !!prevSource && prevSource.length === history.length
+    const items = new Array<ActivityItem>(history.length)
+    for (let i = 0; i < history.length; i++) {
+        const entry = history[i]
+        if (prevSource && prevItems && prevSource[i] === entry) items[i] = prevItems[i]
+        else {
+            items[i] = historyEntryToActivityItem(entry)
+            same = false
+        }
+    }
+    return { source: history, items: same && prevItems ? prevItems : items }
+}
+
 export function historyEntryToActivityItem(entry: HistoryEntry): ActivityItem {
     return {
         id: entry.id,
@@ -453,7 +528,18 @@ export function historyEntryToActivityItem(entry: HistoryEntry): ActivityItem {
         firstWatched: entry.firstWatched,
         duration: entry.duration,
         watched: entry.isFromEventLog ? entry.watched : (entry.liveWatched ?? entry.watched),
-        progress: Math.min(entry.isFromEventLog ? entry.progress : (entry.liveProgress ?? entry.progress), 100),
+        // The live overlay is the CURRENT state of this exact play identity (attached only
+        // to the newest event of the identity while the library still holds the row), so
+        // its progress is the display state; the event's own measure stays historical
+        // (#85's unmeasured-event borrow and Sol R1 F5's 23%-event-vs-93%-row both hold).
+        progress: Math.min(
+            entry.liveProgress ?? entry.progress,
+            100,
+        ),
+        // Authoritative current resume, separate from the credited time above (Sol R2-10):
+        // present only when the overlay supplied one, so a near-zero reset never falls
+        // back to historical event credit in the badge.
+        liveResume: entry.liveWatched,
         timesWatched: entry.timesWatched,
         flaggedWatched: entry.flaggedWatched,
         isInProgress: entry.isInProgress,
@@ -464,6 +550,7 @@ export function historyEntryToActivityItem(entry: HistoryEntry): ActivityItem {
         sourceConnectionId: entry.sourceConnectionId,
         backfill: entry.backfill,
         importedSavedState: entry.importedSavedState,
+        timeApproximate: entry.timeApproximate,
         savedEpisodes: entry.savedEpisodes,
         genres: entry.genres,
         readOnly: entry.readOnly,

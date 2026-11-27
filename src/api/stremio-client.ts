@@ -3,18 +3,23 @@ import { AddonDescriptor, AddonManifest } from '@/types/addon'
 import { LibraryItem } from '@/types/activity'
 import { resilientFetch } from '@/lib/api-resilience'
 import { useSyncStore } from '@/store/syncStore'
-import { deriveSyncToken } from '@/lib/crypto'
+import { getSyncPasswordHeader } from '@/lib/sync-auth'
 import { getHostnameIdentifier, identifyAddon } from '@/lib/addon-identifier'
 import { trace } from '@/lib/trace'
+import { restoreKnownManifests } from '@/lib/manifest-placeholder'
 import { ACCOUNT_CONTEXT_SYSTEM_CHECK } from '@/lib/account-contexts'
+import { manifestFetchErrorMessage, readErrorBody } from '@/lib/manifest-fetch-error'
+import { hasStremioAuthKey, NO_STREMIO_KEY_MESSAGE } from '@/lib/stremio-auth-key'
 import { exchangeFacebookLogin, exchangeAppleLogin, deleteStremioUser, type RelayLoginResult } from './stremio-relay'
+import { fetchStremioMetaBatch, validateStremioMetaRows } from '@/lib/stremio-meta-batch'
+import { isStremioSessionGone, stremioSessionGoneError } from '@/lib/stremio-session'
 
 async function getProxyAuthHeaders(): Promise<Record<string, string>> {
     const { auth } = useSyncStore.getState()
     if (!auth.isAuthenticated) return {}
     return {
         'x-sync-user': auth.id,
-        'x-sync-password': await deriveSyncToken(auth.password),
+        'x-sync-password': await getSyncPasswordHeader(auth),
     }
 }
 
@@ -41,13 +46,22 @@ interface SetAddonCollectionOptions {
 
 const ADDON_REFRESH_ERROR_PATTERN = /AddonsPulledFromAPI|UserAddonsLocked|manifest.*missing field|upstream returned 403|forbidden|access denied|status\s*403|\b403\b/i
 
-async function serverPost(path: string, body: Record<string, unknown>, headers?: Record<string, string>) {
+// A server-served last-good collection is not a live read: never cache it or adopt removals from it.
+const recoveredCollections = new WeakSet<AddonDescriptor[]>()
+export function isRecoveredAddonCollection(addons: AddonDescriptor[] | null | undefined): boolean {
+  return Boolean(addons) && recoveredCollections.has(addons as AddonDescriptor[])
+}
+
+async function serverPost(path: string, body: Record<string, unknown>, headers?: Record<string, string>, beforeDispatch?: () => void | Promise<void>) {
+  if ('authKey' in body && !hasStremioAuthKey(body.authKey)) throw new Error(NO_STREMIO_KEY_MESSAGE)
   const authHeaders = await getProxyAuthHeaders()
+  await beforeDispatch?.()
   const res = await resilientFetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders, ...headers },
     body: JSON.stringify(body),
     timeout: 30000,
+    retries: beforeDispatch ? 0 : undefined,
   })
   const text = await res.text()
   let data: Record<string, unknown>
@@ -167,6 +181,7 @@ export class StremioClient {
       }, { 'x-account-context': ACCOUNT_CONTEXT_SYSTEM_CHECK })
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const e = data.error as Record<string, unknown>
         throw new Error((e.message as string) || 'Failed to get user profile')
       }
@@ -198,6 +213,7 @@ export class StremioClient {
       }, { 'x-account-context': accountContext })
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const e = data.error as Record<string, unknown>
         throw new Error((e.message as string) || 'Failed to get sub-profile addons')
       }
@@ -226,6 +242,17 @@ export class StremioClient {
     }
   }
 
+  async getLiveAddonCollectionForBitfield(authKey: string, accountContext: string): Promise<AddonDescriptor[] | null> {
+    try {
+      const data = await serverPost('/api/stremio-proxy', { type: 'AddonCollectionGet', authKey, update: false }, { 'x-account-context': accountContext })
+      const result = data?.result as Record<string, unknown> | undefined
+      if (data?.error || data?.recoveredFromLastGood || data?.duplicateAddonTransports || !Array.isArray(result?.addons) || result.addons.length === 0) return null
+      return result.addons as AddonDescriptor[]
+    } catch {
+      return null
+    }
+  }
+
   async getAddonCollection(authKey: string, accountContext: string = ACCOUNT_CONTEXT_SYSTEM_CHECK, update: boolean = true): Promise<AddonDescriptor[]> {
     try {
       const start = Date.now()
@@ -247,6 +274,7 @@ export class StremioClient {
       }
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const e = data.error as Record<string, unknown>
         const message = typeof data.error === 'string' ? data.error : (e.message as string)
         throw new Error(message || 'Failed to get addon collection')
@@ -260,7 +288,7 @@ export class StremioClient {
         return []
       }
 
-       return (result.addons as Record<string, unknown>[]).map((addon: Record<string, unknown>) => {
+       const collection = (result.addons as Record<string, unknown>[]).map((addon: Record<string, unknown>) => {
          const transportUrl = (addon.transportUrl as string) || ''
          const manifest = (addon.manifest || {}) as Record<string, unknown>
          const rawManifest = (!manifest.name && addon.transportName)
@@ -280,6 +308,10 @@ export class StremioClient {
            }
          }
        })
+       // A manifest Stremio could not resolve stays unresolved: the stored real one wins.
+       const restored = restoreKnownManifests(collection)
+       if (data?.recoveredFromLastGood === true) recoveredCollections.add(restored)
+       return restored
     } catch (error) {
       if (error instanceof Error) {
         if (error.message.includes('401')) throw new Error('Invalid or expired auth key')
@@ -306,6 +338,7 @@ export class StremioClient {
       trace('stremio', 'api-call', { method: 'AddonCollectionSet', timing: Date.now() - start })
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const err = data.error as Record<string, unknown>
         const rawMessage = (err.message as string) || 'Failed to update addon collection'
         if (/descriptor.*size|payload.*too.*large|max.*size|413/i.test(rawMessage)) {
@@ -373,8 +406,8 @@ export class StremioClient {
       })
 
       if (!response.ok) {
-        if (response.status === 404) throw new Error('Addon manifest not found at this URL')
-        throw new Error(`Addon server responded with ${response.status}`)
+        const body = shouldFetchDirectly ? null : await readErrorBody(response)
+        throw new Error(manifestFetchErrorMessage(response.status, body, !shouldFetchDirectly))
       }
 
       let manifestData: Record<string, unknown>
@@ -431,6 +464,7 @@ export class StremioClient {
       trace('stremio', 'api-call', { method: 'DatastoreGet', timing: Date.now() - start })
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const e = data.error as Record<string, unknown>
         throw new Error((e.message as string) || 'Failed to get library items')
       }
@@ -453,7 +487,7 @@ export class StremioClient {
     }
   }
 
-  async getLibraryItemsByIds(authKey: string, ids: string[], accountContext: string = ACCOUNT_CONTEXT_SYSTEM_CHECK): Promise<LibraryItem[]> {
+  async getLibraryItemsByIds(authKey: string, ids: string[], accountContext: string = ACCOUNT_CONTEXT_SYSTEM_CHECK, strict: boolean = false): Promise<LibraryItem[]> {
     try {
       const start = Date.now()
       const data = await serverPost('/api/stremio-proxy', {
@@ -465,6 +499,7 @@ export class StremioClient {
       trace('stremio', 'api-call', { method: 'DatastoreGet', timing: Date.now() - start, ids: ids.length })
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const e = data.error as Record<string, unknown>
         throw new Error((e.message as string) || 'Failed to get library items')
       }
@@ -480,6 +515,7 @@ export class StremioClient {
         return (result as Record<string, LibraryItem[]>).library
       }
 
+      if (strict) throw new Error('Stremio returned an invalid library response')
       return []
     } catch (error) {
       if (error instanceof Error) {
@@ -503,6 +539,7 @@ export class StremioClient {
       trace('stremio', 'api-call', { method: 'DatastoreMeta', timing: Date.now() - start })
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const e = data.error as Record<string, unknown>
         throw new Error((e.message as string) || 'Failed to get library meta')
       }
@@ -512,7 +549,9 @@ export class StremioClient {
 
       const result = data?.result as unknown
       if (Array.isArray(result)) {
-        return result as Array<[string, number]>
+        const validated = validateStremioMetaRows(result)
+        if (!validated) throw new Error('Invalid Stremio library metadata response')
+        return validated
       }
       return []
     } catch (error) {
@@ -524,33 +563,48 @@ export class StremioClient {
     }
   }
 
-  // Results preserve request order; null slots require a full per-account fetch.
+  // Results preserve request order; a failed chunk becomes null slots so successful
+  // chunks remain usable and only those accounts need the full per-account fetch.
   async getLibraryMetaBatch(entries: Array<{ authKey: string; accountContext?: string }>): Promise<Array<Array<[string, number]> | null>> {
-    const out: Array<Array<[string, number]> | null> = []
-    const CHUNK = 25
-    for (let i = 0; i < entries.length; i += CHUNK) {
-      const chunk = entries.slice(i, i + CHUNK)
+    const postChunk = async (chunk: Array<{ authKey: string; accountContext?: string }>): Promise<unknown> => {
       const start = Date.now()
-      const data = await serverPost('/api/stremio-meta-batch', {
-        requests: chunk.map(e => ({ authKey: e.authKey, accountContext: e.accountContext })),
-      })
-      trace('stremio', 'api-call', { method: 'DatastoreMetaBatch', timing: Date.now() - start, accounts: chunk.length })
-      if (data?.error) {
-        const e = data.error as Record<string, unknown>
-        throw new Error((e.message as string) || 'Failed to get library meta batch')
-      }
-      const result = data?.result as unknown
-      if (!Array.isArray(result) || result.length !== chunk.length) {
-        throw new Error('Malformed batch meta response')
-      }
-      for (const row of result) {
-        const valid = Array.isArray(row) && row.every(item =>
-          Array.isArray(item) && item.length === 2 && typeof item[0] === 'string'
-          && typeof item[1] === 'number' && Number.isFinite(item[1]))
-        out.push(valid ? (row as Array<[string, number]>) : null)
+      try {
+        const data = await serverPost('/api/stremio-meta-batch', {
+          requests: chunk.map(e => ({ authKey: e.authKey, accountContext: e.accountContext })),
+        })
+        trace('stremio', 'api-call', { method: 'DatastoreMetaBatch', timing: Date.now() - start, accounts: chunk.length })
+        return data
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const cap = message.match(/accepts at most (\d+) requests/i)?.[1]
+        const limit = cap ? Number(cap) : 0
+        if (!Number.isInteger(limit) || limit < 1 || limit >= chunk.length) throw error
+
+        // A deployment may run with DATASTORE_META_BATCH_MAX below the client's
+        // default. Split only after the server tells us its effective limit so
+        // the original result slots and per-account fallback semantics survive.
+        const rows: unknown[] = []
+        for (let i = 0; i < chunk.length; i += limit) {
+          const part = chunk.slice(i, i + limit)
+          let response: { result?: unknown } | null = null
+          try {
+            response = await postChunk(part) as { result?: unknown }
+          } catch {
+            response = null
+          }
+          if (!Array.isArray(response?.result) || response.result.length !== part.length) {
+            rows.push(...part.map(() => null))
+          } else {
+            rows.push(...response.result)
+          }
+        }
+        return { result: rows }
       }
     }
-    return out
+
+    return fetchStremioMetaBatch(entries, async (chunk) => {
+      return postChunk(chunk) as Promise<{ result?: unknown }>
+    })
   }
 
   async testCORS(): Promise<boolean> {
@@ -593,6 +647,7 @@ export class StremioClient {
       }, { 'x-account-context': accountContext })
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const err = data.error as Record<string, unknown>
         throw new Error((err.message as string) || 'Failed to add library item')
       }
@@ -622,6 +677,7 @@ export class StremioClient {
         }, { 'x-account-context': accountContext })
 
         if (data?.error) {
+          if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
           const err = data.error as Record<string, unknown>
           throw new Error((err.message as string) || (typeof data.error === 'string' ? String(data.error) : '') || 'Failed to push library items')
         }
@@ -637,7 +693,7 @@ export class StremioClient {
     }
   }
 
-  async upsertLibraryItem(authKey: string, item: LibraryItem, accountContext: string = ACCOUNT_CONTEXT_SYSTEM_CHECK): Promise<void> {
+  async upsertLibraryItem(authKey: string, item: LibraryItem, accountContext: string = ACCOUNT_CONTEXT_SYSTEM_CHECK, beforeDispatch?: () => void | Promise<void>): Promise<void> {
     try {
       // Preserve a caller-supplied mtime: bitfield rewrites must not masquerade as fresh watches.
       const fullItem = { ...item, removed: false, _mtime: item._mtime || new Date().toISOString() }
@@ -647,13 +703,14 @@ export class StremioClient {
         authKey,
         collection: 'libraryItem',
         changes: [fullItem]
-      }, { 'x-account-context': accountContext })
+      }, { 'x-account-context': accountContext }, beforeDispatch)
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const err = data.error as Record<string, unknown>
         throw new Error((err.message as string) || 'Failed to update library item')
       }
-      if (data?.result === false) {
+      if (!(data?.result === true || (data?.result && typeof data.result === 'object' && (data.result as Record<string, unknown>).success === true))) {
         throw new Error('Stremio rejected the library update')
       }
     } catch (error) {
@@ -664,7 +721,7 @@ export class StremioClient {
     }
   }
 
-  async removeLibraryItem(authKey: string, item: LibraryItem | string, accountContext: string = ACCOUNT_CONTEXT_SYSTEM_CHECK): Promise<void> {
+  async removeLibraryItem(authKey: string, item: LibraryItem | string, accountContext: string = ACCOUNT_CONTEXT_SYSTEM_CHECK, beforeDispatch?: () => void): Promise<void> {
     try {
       const fullItem = typeof item === 'string'
         ? { _id: item, removed: true, _mtime: new Date().toISOString() }
@@ -675,13 +732,14 @@ export class StremioClient {
         authKey,
         collection: 'libraryItem',
         changes: [fullItem]
-      }, { 'x-account-context': accountContext })
+      }, { 'x-account-context': accountContext }, beforeDispatch)
 
       if (data?.error) {
+        if (isStremioSessionGone(data.error)) throw stremioSessionGoneError()
         const err = data.error as Record<string, unknown>
         throw new Error((err.message as string) || 'Failed to remove library item')
       }
-      if (data?.result === false) {
+      if (data?.result === false || (beforeDispatch && !(data?.result === true || (data?.result && typeof data.result === 'object' && (data.result as Record<string, unknown>).success === true)))) {
         throw new Error('Stremio rejected the library removal')
       }
     } catch (error) {

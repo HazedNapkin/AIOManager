@@ -1,7 +1,9 @@
 import { useSyncStore, learnServerCredentialedAccounts } from '@/store/syncStore'
+import { syncUploadTimeoutMs } from '@/lib/api-resilience'
 import { getDeviceAwareAuthHeaders } from '@/lib/device-session'
-import { useWatchEventStore, type ServerActivityEvent } from '@/store/watchEventStore'
+import type { ServerActivityEvent } from '@/store/watchEventStore'
 import { takePendingStremioRepoints, clearPendingStremioRepoint, convertPendingLoginsRemovedToRepoint } from '@/lib/stremio-repoint'
+import { acknowledgedTransitionAccounts } from '@/lib/credential-sync-ack'
 import { getActiveWorkspaceId } from '@/lib/workspace-persistence'
 import { useAuthStore } from '@/store/authStore'
 import { useAccountStore } from '@/store/accountStore'
@@ -20,7 +22,7 @@ interface ActivityServerStatus {
     totalSnapshots?: number
 }
 
-let statusCache: { key: string; ts: number; value: ActivityServerStatus | null } | null = null
+let statusCache: { key: string; ts: number; value: ActivityServerStatus | null; etag: string | null } | null = null
 
 function getApiBase(serverUrl: string | undefined): string {
     const base = (serverUrl || DEFAULT_SERVER).replace(/\/+$/, '')
@@ -45,16 +47,22 @@ async function getActivityServerStatus(apiPath: string, authHeaders: Record<stri
     }
 
     try {
-        const status = await fetchWithTimeout(`${apiPath}/activity/status`, { headers: authHeaders })
+        const headers: Record<string, string> = { ...authHeaders }
+        if (statusCache && statusCache.key === cacheKey && statusCache.etag) headers['If-None-Match'] = statusCache.etag
+        const status = await fetchWithTimeout(`${apiPath}/activity/status`, { headers })
+        if (status.status === 304 && statusCache && statusCache.key === cacheKey && statusCache.value) {
+            statusCache = { ...statusCache, ts: Date.now() }
+            return statusCache.value
+        }
         if (!status.ok) {
-            statusCache = { key: cacheKey, ts: Date.now(), value: null }
+            statusCache = { key: cacheKey, ts: Date.now(), value: null, etag: null }
             return null
         }
         const value = await status.json()
-        statusCache = { key: cacheKey, ts: Date.now(), value }
+        statusCache = { key: cacheKey, ts: Date.now(), value, etag: status.headers.get('etag') }
         return value
     } catch {
-        statusCache = { key: cacheKey, ts: Date.now(), value: null }
+        statusCache = { key: cacheKey, ts: Date.now(), value: null, etag: null }
         return null
     }
 }
@@ -77,9 +85,22 @@ function writeActivityCursor(ts: number) {
     try { localStorage.setItem(ACTIVITY_CURSOR_KEY, JSON.stringify({ ts, at: Date.now() })) } catch {}
 }
 
+// The watch-event store is only needed once server events actually merge; load it
+// lazily so it stays out of the boot chunk graph.
+async function mergeServerEvents(batch: ServerActivityEvent[], workspace: string): Promise<boolean> {
+    const { useWatchEventStore } = await import('@/store/watchEventStore')
+    if (getActiveWorkspaceId() !== workspace) return false
+    useWatchEventStore.getState().mergeServerEvents(batch)
+    return true
+}
+
 export async function fetchAndMergeServerEvents(): Promise<number> {
     const { auth, serverUrl } = useSyncStore.getState()
     if (!auth.isAuthenticated) return 0
+    // The rows belong to the workspace that asked for them: a response that lands after a
+    // workspace switch is dropped, never merged, persisted or used to move the cursor.
+    const workspace = getActiveWorkspaceId()
+    const stillOurs = () => getActiveWorkspaceId() === workspace
     let authHeaders: Record<string, string>
     try {
         authHeaders = await getDeviceAwareAuthHeaders()
@@ -87,7 +108,7 @@ export async function fetchAndMergeServerEvents(): Promise<number> {
 
     const apiPath = getApiBase(serverUrl)
     const status = await getActivityServerStatus(apiPath, authHeaders)
-    if (!status?.engineEnabled) return 0
+    if (!status?.engineEnabled || !stillOurs()) return 0
 
     const since = readActivityCursor()
     let totalMerged = 0
@@ -107,6 +128,7 @@ export async function fetchAndMergeServerEvents(): Promise<number> {
             if (!res.ok) break
 
             const data = await res.json()
+            if (!stillOurs()) return 0
             const events = (data.events || []) as ServerActivityEvent[]
 
             if (events.length === 0) { pullComplete = true; break }
@@ -116,7 +138,7 @@ export async function fetchAndMergeServerEvents(): Promise<number> {
             for (const e of events) if (e.timestamp > maxTs) maxTs = e.timestamp
 
             if (batch.length >= MERGE_FLUSH_LIMIT) {
-                useWatchEventStore.getState().mergeServerEvents(batch)
+                if (!await mergeServerEvents(batch, workspace)) return 0
                 batch.length = 0
             }
 
@@ -127,8 +149,8 @@ export async function fetchAndMergeServerEvents(): Promise<number> {
         }
     }
 
-    if (batch.length > 0) useWatchEventStore.getState().mergeServerEvents(batch)
-    if (pullComplete && maxTs > 0) writeActivityCursor(maxTs)
+    if (batch.length > 0 && !await mergeServerEvents(batch, workspace)) return 0
+    if (pullComplete && maxTs > 0 && stillOurs()) writeActivityCursor(maxTs)
 
     return totalMerged
 }
@@ -246,12 +268,12 @@ export async function syncCredentialsToServer(): Promise<number> {
         return Promise.all(secondaries.map(async c => {
             try {
                 const plainKey = await getCachedAuthKey(c.credentials.authKey, encryptionKey)
-                if (plainKey) return { accountId: a.id, connectionId: c.id, authKey: plainKey }
+                if (plainKey) return { accountId: a.id, connectionId: c.id, authKey: plainKey, ...(c.generation ? { generation: c.generation } : {}) }
             } catch { /* unreadable secondary key: not registered this round, still live */ }
             return null
         }))
     }))
-    const connectionKeys = connectionResults.flat().filter((r): r is { accountId: string; connectionId: string; authKey: string } => r !== null)
+    const connectionKeys = connectionResults.flat().filter((r): r is { accountId: string; connectionId: string; authKey: string; generation?: string } => r !== null)
 
     // Deliberate canonical transitions recorded by connectionStore (re-point migration,
     // last-login removal). Attached to this one sync; a failed post leaves them armed,
@@ -278,28 +300,30 @@ export async function syncCredentialsToServer(): Promise<number> {
         // server, vault key or any stremio identity fact changed during the decrypts —
         // posting stale keys under a moved context could clobber fresher state.
         if (!ownershipValid()) return 0
+        const credentialBody = JSON.stringify({
+            accounts: authKeys,
+            connections: connectionKeys,
+            liveConnectionIds,
+            removedStremioLogins,
+            allAccountIds: accounts.map(a => a.id),
+        })
         const res = await fetchWithTimeout(`${apiPath}/credentials/sync`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
                 ...authHeaders,
             },
-            body: JSON.stringify({
-                accounts: authKeys,
-                connections: connectionKeys,
-                liveConnectionIds,
-                removedStremioLogins,
-                allAccountIds: accounts.map(a => a.id),
-            }),
-        })
+            body: credentialBody,
+        }, syncUploadTimeoutMs(credentialBody.length))
         if (!res.ok) return 0
         const data = await res.json()
         // Publish side effects (learned accounts, consumed transition notes) only while
         // STILL on the exact ownership that captured them.
         if (!ownershipValid()) return data.synced || 0
         learnServerCredentialedAccounts(data.serverStremioCredentialedAccounts)
+        const acknowledged = new Set(acknowledgedTransitionAccounts(Object.keys(pending), data))
         for (const [accountId, note] of Object.entries(pending)) {
-            clearPendingStremioRepoint(accountId, note)
+            if (acknowledged.has(accountId)) clearPendingStremioRepoint(accountId, note)
         }
         return data.synced || 0
     } catch {
@@ -312,7 +336,37 @@ export async function pushCredentialsToServer(): Promise<number> {
     return syncCredentialsToServer()
 }
 
-// Per-event server deletes, fired fire-and-forget from watchEventStore.removeEvents after the
+const BULK_DELETE_CHUNK = 500
+const MAX_RATE_LIMIT_RETRIES = 6
+
+function retryDelayMs(res: Response, attempt: number): number {
+    const header = Number(res.headers.get('retry-after'))
+    const seconds = Number.isFinite(header) && header > 0 ? header : Math.min(2 ** attempt, 30)
+    return Math.min(seconds, 65) * 1000
+}
+
+type DeleteOutcome = 'ok' | 'unsupported' | 'failed'
+
+// A 429 waits out Retry-After and retries; 404/405 means the server predates the bulk route.
+async function sendDelete(url: string, init: RequestInit): Promise<{ outcome: DeleteOutcome; res?: Response }> {
+    for (let attempt = 0; ; attempt++) {
+        let res: Response
+        try {
+            res = await fetchWithTimeout(url, init)
+        } catch {
+            return { outcome: 'failed' }
+        }
+        if (res.ok) return { outcome: 'ok', res }
+        if (res.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
+            await new Promise(resolve => setTimeout(resolve, retryDelayMs(res, attempt)))
+            continue
+        }
+        return { outcome: res.status === 404 || res.status === 405 ? 'unsupported' : 'failed', res }
+    }
+}
+
+// Server deletes for removed events, in chunks to the bulk route (per-id fallback on older
+// servers), fired fire-and-forget from watchEventStore.removeEvents after the
 // local drop. Each id is the server's own event id (evt_…, preserved on locally merged server
 // events), so the route stays owner-scoped and idempotent — ids that never reached the server
 // (locally-generated events) simply delete nothing. Not engine-gated, like the credential core:
@@ -326,15 +380,34 @@ export async function deleteServerActivityEvents(eventIds: string[]): Promise<nu
     } catch { return 0 }
 
     const apiPath = getApiBase(serverUrl)
+    const unique = [...new Set(eventIds)]
     let deleted = 0
-    for (const eventId of eventIds) {
-        try {
-            const res = await fetchWithTimeout(`${apiPath}/activity/events/${encodeURIComponent(eventId)}`, {
-                method: 'DELETE',
+    let failed = 0
+    let bulkSupported = true
+    for (let i = 0; i < unique.length; i += BULK_DELETE_CHUNK) {
+        const chunk = unique.slice(i, i + BULK_DELETE_CHUNK)
+        if (bulkSupported) {
+            const { outcome, res } = await sendDelete(`${apiPath}/activity/events/delete`, {
+                method: 'POST',
                 headers: authHeaders,
+                body: JSON.stringify({ ids: chunk }),
             })
-            if (res.ok) deleted++
-        } catch { /* fire-and-forget: a missed row re-merges on the next pull and stays tombstoned locally */ }
+            if (outcome === 'ok') {
+                try { deleted += Number((await res!.json()).deleted) || 0 } catch { /* acknowledged, count unknown */ }
+                continue
+            }
+            if (outcome === 'failed') { failed += chunk.length; continue }
+            bulkSupported = false
+        }
+        // No body, so no JSON content type: Fastify answers 400 to an empty JSON body.
+        const { 'Content-Type': _contentType, ...headers } = authHeaders
+        for (const eventId of chunk) {
+            const { outcome } = await sendDelete(`${apiPath}/activity/events/${encodeURIComponent(eventId)}`, { method: 'DELETE', headers })
+            if (outcome === 'ok') deleted++
+            else failed++
+        }
     }
+    // A missed row re-merges on the next pull; it stays hidden by the local tombstone until then.
+    if (failed > 0) console.warn(`[ActivityServer] ${failed} of ${unique.length} event deletes were not acknowledged by the server`)
     return deleted
 }

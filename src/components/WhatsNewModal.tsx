@@ -6,6 +6,7 @@ import { useEffect, useState, useCallback } from 'react'
 import pkg from '../../package.json'
 import { useUIStore } from '@/store/uiStore'
 import { useSyncStore } from '@/store/syncStore'
+import { openWhenNoTextEntry } from '@/lib/text-entry-focus'
 
 interface Release {
     tag_name: string
@@ -24,13 +25,13 @@ const FALLBACK_RELEASE: Release = {
     html_url: `https://github.com/sonicx161/AIOManager/releases/tag/v${pkg.version}`,
     body: `### Connections
 
-- **Multi-platform connections** - Mirror your addon configuration to Stremio, Nuvio, Hydra (inbound and outbound), and RealStream from a single account.
+- **RealStream** - RealStream was retired for RealFin, a Jellyfin app that works with regular Jellyfin servers and AIOStreams or AIOMetadata Jellyfin servers. Existing connections no longer sync and can be removed without affecting your addons or other connections.
+- **Multi-platform connections** - Mirror your addon configuration to Stremio, Nuvio, and Hydra (inbound and outbound) from a single account.
 
 - **Bidirectional reconciler** - The sync engine detects changes on both sides and propagates them. Addons added or removed on any connected platform sync to all others.
 
 - **Connection API keys** - Credentials are encrypted at rest on the server using AES-256-GCM and never exposed to the client after initial setup.
 
-- **RealStream driver** - Native RealStream integration with server-side token custody and automatic refresh.
 
 ### Discover
 
@@ -104,12 +105,12 @@ export function WhatsNewModal({ triggerOpen, onOpenChange }: {
     }, [open, releases.length, fetchReleases])
 
     useEffect(() => {
+        // The operator console is not the app; release notes wait for the next app visit.
+        if (window.location.pathname.startsWith('/dashboard')) return
         if (lastSeenVersion !== currentVersion) {
-            // Small delay so the app finishes mounting first
-            const timer = setTimeout(() => {
-                setOpen(true)
-            }, 1500)
-            return () => clearTimeout(timer)
+            // Small delay so the app finishes mounting first, and the dialog never pulls
+            // focus out of a field the user is typing in.
+            return openWhenNoTextEntry(() => setOpen(true), 1500)
         }
     }, [currentVersion, setOpen, lastSeenVersion])
 
@@ -205,7 +206,7 @@ export function WhatsNewModal({ triggerOpen, onOpenChange }: {
 
     return (
         <Dialog open={open} onOpenChange={handleOpenChange}>
-            <DialogContent className="flex max-h-[88vh] min-h-0 w-[calc(100vw-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
+            <DialogContent className="flex max-h-[88vh] min-h-0 sm:w-[calc(100vw-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
 
                 <DialogHeader className="flex-shrink-0 border-b border-border/30 bg-card px-6 pb-4 pt-6">
                     <div className="flex items-start gap-3 pr-10">

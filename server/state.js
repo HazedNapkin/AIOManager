@@ -3,6 +3,10 @@ import crypto from 'crypto'
 export const authCache = new Map()
 export const AUTH_CACHE_TTL = 60_000
 
+// Env-tunable LRU cap for the shared auth cache (sync + device namespaces);
+// see setCachedAuth for the sizing rationale.
+export const AUTH_CACHE_MAX = Math.max(1000, parseInt(process.env.AUTH_CACHE_MAX || '10000', 10) || 10000)
+
 export const hashAuthPassword = (password) => crypto.createHash('sha256').update(String(password)).digest('hex')
 
 export function getCachedAuth(key) {
@@ -17,14 +21,33 @@ export function getCachedAuth(key) {
     return entry.passwordHash
 }
 
-export function setCachedAuth(key, password) {
-    authCache.set(key, { passwordHash: hashAuthPassword(password), ts: Date.now() })
-    // Cap sized for the namespace mix: 'sync:<uuid>' (one per account) plus
-    // 'device:<uuid>:<deviceId>' (one per enrolled device). At 200 the shared
-    // LRU thrashed on instances with >200 accounts or many devices, forcing a
-    // full scrypt per request; 1000 keeps hot entries resident at trivial
-    // memory cost (~100 bytes/entry).
-    if (authCache.size > 1000) {
+// Bound variant: an entry created with setCachedAuth(key, password, storedHash)
+// certifies that password only for that exact stored credential. A hit requires
+// the stored credential still to be the identical string, so a stale entry can
+// never authorize against a credential it did not verify (e.g. installed by a
+// racing restore). Entries without a binding never match here.
+export function getCachedAuthBound(key, storedHash) {
+    const entry = authCache.get(key)
+    if (!entry || entry.bound === undefined || entry.bound !== storedHash) return null
+    if (Date.now() - entry.ts > AUTH_CACHE_TTL) {
+        authCache.delete(key)
+        return null
+    }
+    authCache.delete(key)
+    authCache.set(key, entry)
+    return entry.passwordHash
+}
+
+// Password cache key for one workspace id, encoded so no id can collide with another key.
+export const passwordCacheKey = (id) => JSON.stringify(['sync', String(id)])
+
+export function setCachedAuth(key, password, boundHash) {
+    authCache.set(key, { passwordHash: hashAuthPassword(password), ts: Date.now(), ...(boundHash !== undefined ? { bound: boundHash } : {}) })
+    // One entry per workspace with a recent password check (~350 bytes each, ~3.5 MB at the
+    // default 10 000 cap). Above the cap the LRU evicts entries inside their 60s TTL, so those
+    // workspaces pay a DB read and a password scrypt again. AUTH_CACHE_MAX overrides; below
+    // 1000 is rejected to keep a typo from silently reintroducing the thrash.
+    if (authCache.size > AUTH_CACHE_MAX) {
         const oldest = authCache.keys().next().value
         authCache.delete(oldest)
     }
@@ -32,14 +55,6 @@ export function setCachedAuth(key, password) {
 
 export function invalidateCachedAuth(key) {
     authCache.delete(key)
-}
-
-// Invalidate every entry under a namespace prefix, e.g. 'device:<uuid>:' when
-// a credential epoch bump kills all of an account's device sessions.
-export function invalidateCachedAuthPrefix(prefix) {
-    for (const key of authCache.keys()) {
-        if (key.startsWith(prefix)) authCache.delete(key)
-    }
 }
 
 export const proxyQueue = []
@@ -58,5 +73,7 @@ export const serverState = {
     lastWorkerRun: Date.now(),
     autopilotInterval: null,
     autopilotScanCursor: '',
-    autopilotLastCycleStats: null
+    autopilotLastCycleStats: null,
+    autopilotLastCycleEndedAt: null,
+    autopilotWatchdog: null
 }

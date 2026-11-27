@@ -1,5 +1,7 @@
 import { WatchMigrationError } from './failures.ts'
+import { isStremioSessionGone } from '../stremio-session.ts'
 import type { MigrationFailure } from './types.ts'
+import { hasStremioAuthKey, NO_STREMIO_KEY_MESSAGE } from '../stremio-auth-key.ts'
 
 type StremioOperation = 'GetUser' | 'DatastoreGet' | 'DatastorePut'
 
@@ -125,7 +127,8 @@ export function createStremioWatchRequest(options: RequestOptions) {
     const sleepFn = options.sleep ?? sleep
     const now = options.now ?? Date.now
     const pacer = options.pacer ?? stremioWatchRequestPacer(`account:${options.accountId}`)
-    return async (type: StremioOperation, body: Record<string, unknown>, signal: AbortSignal): Promise<unknown> => {
+    return async (type: StremioOperation, body: Record<string, unknown>, signal: AbortSignal, beforeDispatch?: () => void | Promise<void>): Promise<unknown> => {
+        if (!hasStremioAuthKey(options.authKey)) throw new Error(NO_STREMIO_KEY_MESSAGE)
         const stage: MigrationFailure['stage'] = type === 'GetUser' ? 'identity' : type === 'DatastorePut' ? 'write' : 'prewrite'
         // Reads may retry a transient transport failure. Never replay a library
         // replacement here: an interrupted write may have reached Stremio already.
@@ -140,13 +143,19 @@ export function createStremioWatchRequest(options: RequestOptions) {
             // here so no request leaves with auth captured before the wait.
             options.assertCurrent()
             signal.throwIfAborted()
+            // Writes re-assert their pre-write freshness here: header and pacing waits
+            // can outlast the freshness bound, so the guard runs on every attempt,
+            // immediately before the request leaves.
+            await beforeDispatch?.()
+            options.assertCurrent()
+            signal.throwIfAborted()
             let response: Response
             try {
                 response = await (options.fetch ?? fetch)('/api/stremio-proxy', {
                     method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', 'x-account-context': options.accountId },
                     body: JSON.stringify({ ...body, type, authKey: options.authKey }),
                     signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-                    credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
+                    credentials: 'same-origin', referrerPolicy: 'no-referrer', redirect: 'manual',
                 })
             } catch (error) {
                 signal.throwIfAborted()
@@ -156,6 +165,9 @@ export function createStremioWatchRequest(options: RequestOptions) {
                     continue
                 }
                 throw new WatchMigrationError({ stage, reason, attempts: attempt + 1 })
+            }
+            if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+                throw new WatchMigrationError({ stage, reason: 'proxy_redirect' })
             }
             if (!response.ok) {
                 const retryable = response.status === 429 || response.status >= 500
@@ -187,6 +199,7 @@ export function createStremioWatchRequest(options: RequestOptions) {
             }
             if (!data || typeof data !== 'object' || Array.isArray(data)) throw new WatchMigrationError({ stage, reason: 'invalid_response', attempts: attempt + 1 })
             const envelope = data as Record<string, unknown>
+            if (isStremioSessionGone(envelope.error)) throw new WatchMigrationError({ stage, reason: 'remote_declined', httpStatus: 401, attempts: attempt + 1 })
             if (envelope.error || envelope.result === false || envelope.result === undefined) throw new WatchMigrationError({ stage, reason: 'remote_declined', attempts: attempt + 1 })
             return envelope.result
         }

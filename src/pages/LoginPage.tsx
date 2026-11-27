@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { Suspense, useState, useEffect, useRef } from 'react'
 import { useSyncStore } from '@/store/syncStore'
 import { captureSyncOwnership, syncRuntime, type SyncOwnership } from '@/store/sync-store-helpers'
 import { Button } from '@/components/ui/button'
@@ -12,14 +12,18 @@ import { toast } from '@/hooks/use-toast'
 import { useSearchParams, useNavigate, Link } from 'react-router-dom'
 import { useTheme } from '@/contexts/ThemeContext'
 import { BrandLogo } from '@/components/common/BrandLogo'
+import { lazyChunk } from '@/lib/lazy-chunk'
 import { useAuthStore } from '@/store/authStore'
 import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog'
 import { clearLocalAuthSecrets, restoreLocalAuthSecrets } from '@/lib/crypto'
 import { apiGet } from '@/lib/http-client'
+import { endSessionAuthKey } from '@/lib/session-sync-token'
+import { CREDENTIALS_INCORRECT, firstMissingSignInField, signInErrorMessage, type SignInField } from '@/lib/login-errors'
 import {
     deactivateDeviceAuth,
     enrollRememberedDevice,
+    requestSessionAuthKey,
     getRememberedGateInfo,
     unlockWithDevice,
     type RememberedGateInfo,
@@ -35,6 +39,8 @@ import pkg from '../../package.json'
 interface LoginPageProps {
     initialMode?: 'login' | 'register'
 }
+
+const DashboardEntry = lazyChunk(() => import('@/components/common/DashboardEntry').then(m => ({ default: m.DashboardEntry })))
 
 // A failed login can restore its prior workspace while retaining the same generation.
 const isSupersededAuthFailure = (e: unknown, attempt: number, latest: number, ownership?: SyncOwnership) =>
@@ -82,14 +88,21 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
 
     const [loading, setLoading] = useState(false)
     const [loginError, setLoginError] = useState<string | null>(null)
+    const [missingField, setMissingField] = useState<SignInField | null>(null)
     const [regError, setRegError] = useState<string | null>(null)
     const [registrationsClosed, setRegistrationsClosed] = useState(false)
 
     const passwordsMatch = regPass === regPassConfirm || !regPassConfirm
     const normalizedLoginError = loginError?.toLowerCase() ?? ''
     const notFoundError = normalizedLoginError.includes('not found')
+    const credentialsError = loginError === CREDENTIALS_INCORRECT
     const sessionRestoreError = loginError ? /database is locked|vault is locked|session expired|app is not initialized|encryption metadata|unlock (?:the )?app/i.test(loginError) : false
-    const passwordError = loginError ? /password|decrypt/i.test(loginError) && !sessionRestoreError : false
+    const passwordError = loginError ? /password|decrypt/i.test(loginError) && !sessionRestoreError && !credentialsError : false
+
+    const flagMissing = (field: SignInField) => {
+        setMissingField(field)
+        document.getElementById(field === 'uuid' ? 'login-uuid' : 'login-password')?.focus()
+    }
 
     useEffect(() => {
         apiGet<{ customHtml?: string; registrationsClosed?: boolean }>('/config')
@@ -185,7 +198,10 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
     }
 
     const maybeRememberDevice = () => {
-        if (!remember) return
+        if (!remember) {
+            void requestSessionAuthKey()
+            return
+        }
         void (async () => {
             try {
                 const enrolled = await enrollRememberedDevice()
@@ -203,13 +219,14 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
 
     const handleUnlock = async () => {
         if (!loginPass) {
-            toast({ variant: "destructive", title: "Password required", description: "Enter your master password." })
+            flagMissing('password')
             return
         }
 
         // Explicit password auth outranks the remembered layer: a stale device session
         // must never rewrite or gate these requests.
         deactivateDeviceAuth()
+        endSessionAuthKey()
         const attempt = ++authAttemptSeq.current
         let ownership = captureSyncOwnership()
         setLoading(false)
@@ -263,14 +280,16 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
     }
 
     const handleLogin = async () => {
-        if (!loginId || !loginPass) {
-            toast({ variant: "destructive", title: "Missing credentials", description: "Enter your UUID and password." })
+        const missing = firstMissingSignInField(loginId, loginPass)
+        if (missing) {
+            flagMissing(missing)
             return
         }
 
         // Explicit password auth outranks the remembered layer: a stale device session
         // must never rewrite or gate these requests.
         deactivateDeviceAuth()
+        endSessionAuthKey()
         const attempt = ++authAttemptSeq.current
         let ownership = captureSyncOwnership()
         setIsUnlocking(false)
@@ -287,7 +306,7 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
         } catch (e) {
             if (import.meta.env.DEV) console.error("Login error:", e)
             if (isSupersededAuthFailure(e, attempt, authAttemptSeq.current, ownership)) return
-            setLoginError((e as Error).message)
+            setLoginError(signInErrorMessage((e as Error).message))
         } finally {
             if (attempt === authAttemptSeq.current) setLoading(false)
         }
@@ -502,9 +521,11 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
                                             name="username"
                                             autoComplete="username"
                                             placeholder="uuid-string..."
-                                            className={`h-11 pl-10 font-mono text-sm ${notFoundError ? 'border-destructive' : ''}`}
+                                            className={`h-11 pl-10 font-mono text-sm ${notFoundError || credentialsError || missingField === 'uuid' ? 'border-destructive' : ''}`}
                                             value={loginId}
-                                            onChange={(e) => { setLoginId(e.target.value.trim()); setLoginError(null); }}
+                                            onChange={(e) => { setLoginId(e.target.value.trim()); setLoginError(null); setMissingField(null); }}
+                                            aria-invalid={notFoundError || credentialsError || missingField === 'uuid' || undefined}
+                                            aria-describedby={missingField === 'uuid' ? 'login-uuid-missing' : undefined}
                                             disabled={isLocked && auth.isAuthenticated}
                                             autoFocus
                                         />
@@ -512,6 +533,11 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
                                     {notFoundError && (
                                         <p className="text-xs text-destructive font-medium animate-in slide-in-from-top-1">
                                             We couldn't find an account with this UUID. Make sure you copied the entire string correctly.
+                                        </p>
+                                    )}
+                                    {missingField === 'uuid' && (
+                                        <p id="login-uuid-missing" role="alert" className="text-xs text-destructive font-medium animate-in slide-in-from-top-1">
+                                            Enter your UUID.
                                         </p>
                                     )}
                                 </div>
@@ -525,10 +551,12 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
                                             name="password"
                                             type={showPassword ? "text" : "password"}
                                             placeholder="••••••••"
-                                            className={`h-11 pl-10 pr-12 ${passwordError ? 'border-destructive' : ''}`}
+                                            className={`h-11 pl-10 pr-12 ${passwordError || credentialsError || missingField === 'password' ? 'border-destructive' : ''}`}
                                             autoComplete="current-password"
                                             value={loginPass}
-                                            onChange={(e) => { setLoginPass(e.target.value); setLoginError(null); }}
+                                            onChange={(e) => { setLoginPass(e.target.value); setLoginError(null); setMissingField(null); }}
+                                            aria-invalid={passwordError || credentialsError || missingField === 'password' || undefined}
+                                            aria-describedby={missingField === 'password' ? 'login-password-missing' : credentialsError ? 'login-credentials-error' : undefined}
                                         />
                                         <Button
                                             type="button"
@@ -541,12 +569,22 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
                                             {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                                         </Button>
                                     </div>
+                                    {missingField === 'password' && (
+                                        <p id="login-password-missing" role="alert" className="text-xs text-destructive font-medium animate-in slide-in-from-top-1">
+                                            Enter your password.
+                                        </p>
+                                    )}
                                     {passwordError && (
                                         <p className="text-xs text-destructive font-medium animate-in slide-in-from-top-1">
                                             The password you entered is incorrect. Try again or check your Caps Lock.
                                         </p>
                                     )}
-                                    {loginError && !notFoundError && !passwordError && !sessionRestoreError && (
+                                    {credentialsError && (
+                                        <p id="login-credentials-error" className="text-xs text-destructive font-medium animate-in slide-in-from-top-1">
+                                            {CREDENTIALS_INCORRECT}
+                                        </p>
+                                    )}
+                                    {loginError && !notFoundError && !passwordError && !credentialsError && !sessionRestoreError && (
                                         <p className="text-xs text-destructive font-medium animate-in slide-in-from-top-1">
                                             {loginError === 'Server error, try again later.'
                                                 ? 'Something went wrong on our end. Wait a moment and try again.'
@@ -571,25 +609,26 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
                                     )}
                                 </div>
 
-                                <div className="space-y-1.5 pt-1">
-                                    <div className="flex items-start gap-2">
-                                        <Checkbox
-                                            id="remember-device"
-                                            className="mt-0.5"
-                                            checked={knownDeviceLogin || remember}
-                                            disabled={knownDeviceLogin}
-                                            onCheckedChange={(checked) => setRemember(checked === true)}
-                                        />
-                                        <Label htmlFor="remember-device" className={`text-sm font-normal leading-snug ${knownDeviceLogin ? 'cursor-default' : 'cursor-pointer'}`}>
-                                            Remember this device
-                                        </Label>
+                                {knownDeviceLogin ? (
+                                    <p className="pt-1 text-xs text-muted-foreground">This device is remembered</p>
+                                ) : (
+                                    <div className="space-y-1.5 pt-1">
+                                        <div className="flex items-start gap-2">
+                                            <Checkbox
+                                                id="remember-device"
+                                                className="mt-0.5"
+                                                checked={remember}
+                                                onCheckedChange={(checked) => setRemember(checked === true)}
+                                            />
+                                            <Label htmlFor="remember-device" className="text-sm font-normal leading-snug cursor-pointer">
+                                                Remember this device
+                                            </Label>
+                                        </div>
+                                        <p className="pl-6 text-xs text-muted-foreground">
+                                            Stay signed in on this device until you sign out or this browser clears its data.
+                                        </p>
                                     </div>
-                                    <p className="pl-6 text-xs text-muted-foreground">
-                                        {knownDeviceLogin
-                                            ? 'This device is already remembered.'
-                                            : 'Stay signed in on this device until you sign out or this browser clears its data.'}
-                                    </p>
-                                </div>
+                                )}
                                 </form>
 
                                 {isLocked && auth.isAuthenticated && unlockFailures >= 2 && (
@@ -694,8 +733,8 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
                     }}
                 />
 
-                <Dialog open={showRegSuccess} onOpenChange={(open) => { if (!open) setShowRegSuccess(false) }}>
-                    <DialogContent className="sm:max-w-md">
+                <Dialog open={showRegSuccess} onOpenChange={(open) => { if (!open && !hasCopied) return; setShowRegSuccess(open) }}>
+                    <DialogContent className="sm:max-w-md" hideClose>
                         <DialogHeader>
                             <div className="flex justify-center mb-4">
                                 <div className="h-12 w-12 rounded-full bg-success/10 flex items-center justify-center">
@@ -713,7 +752,10 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
                                 <Label className="text-xs font-medium text-muted-foreground uppercase">Account UUID</Label>
                                 <div className="relative group">
                                     <div data-theme-part="field" className="p-4 bg-success/10 rounded-lg border border-success/20 flex items-center justify-between gap-3 group-hover:border-success/40 transition-colors">
-                                        <code className="text-sm font-mono font-bold break-all text-success">
+                                        <code
+                                            className="text-sm font-mono font-bold break-all text-success"
+                                            onCopy={() => setHasCopied(true)}
+                                        >
                                             {registeredId}
                                         </code>
                                         <CopyButton
@@ -724,6 +766,9 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
                                         />
                                     </div>
                                 </div>
+                                {!hasCopied && (
+                                    <p className="text-xs text-muted-foreground">Copy your UUID above before continuing. Select it and press Ctrl+C if the button does not work.</p>
+                                )}
                             </div>
 
                             <div data-theme-tone="status" data-theme-part="panel" className="bg-warning/10 border border-warning/20 rounded-lg p-3 space-y-2">
@@ -746,14 +791,14 @@ export function LoginPage({ initialMode = 'login' }: LoginPageProps = {}) {
                             >
                                 Enter dashboard
                             </Button>
-                            {!hasCopied && (
-                                <p className="text-xs text-muted-foreground text-center">Copy your UUID above before continuing.</p>
-                            )}
                         </DialogFooter>
                     </DialogContent>
                 </Dialog>
 
-                <div className="text-center mt-4">
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
+                    <Suspense fallback={null}>
+                        <DashboardEntry />
+                    </Suspense>
                     <Link
                         to="/kronorium"
                         className="text-xs text-muted-foreground hover:text-primary transition-colors"

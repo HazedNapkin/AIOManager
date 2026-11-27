@@ -76,7 +76,8 @@ export interface StremioFanoutResult {
  * minus that login's exclusions — platform-wide stremio entries and exact
  * connection-id entries both apply). The rows policy removes are handed to
  * updateAddons as `authorizedRemovals` so the anti-wipe guard can distinguish a
- * deliberate per-target clear from an accidental wipe (R2).
+ * deliberate per-target clear from an accidental wipe (R2). The payload is exactly
+ * what the hub shows; nothing is held back.
  *
  * `skipConnectionIds` leaves specific logins out of the fan-out (e.g. the login that
  * is already the source of truth for external addon management).
@@ -98,11 +99,11 @@ export async function pushAddonsToStremioConnections(
     const failed: StremioFanoutFailure[] = []
     for (const target of targets) {
         const destination = { platform: 'stremio', connectionId: target.connectionId }
-        const effective = effectiveAddonsFor(addons, destination)
+        const projected = effectiveAddonsFor(addons, destination)
         const authorizedRemovals = excludedUrlsFor(addons, destination)
         try {
             const authKey = await getCachedAuthKey(target.encryptedAuthKey, encryptionKey)
-            await updateAddons(authKey, effective, context, target.isPrimary
+            await updateAddons(authKey, projected, context, target.isPrimary
                 ? { ...writeOptions, authorizedRemovals }
                 : { allowCollectionShrink: writeOptions.allowCollectionShrink, authorizedRemovals })
             written.push(target.connectionId)

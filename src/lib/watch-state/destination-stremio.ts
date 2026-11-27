@@ -2,7 +2,7 @@
 //
 // Interface for runtime integration (the parent owns factories/session wrappers):
 //   createStremioWatchDestination(options) -> WatchStateDestination
-//   options: { connectionId, label, subject, scope, open(signal), seriesVideos?(id) } — exactly
+//   options: { connectionId, label, subject, scope, open(signal), seriesVideos?(id) } - exactly
 //   what stremioWatchSession(account, connection, key, signal, assertCurrent) returns, so the
 //   parent can pass it straight through. options.open(signal) resolves AFTER re-verifying the
 //   remote user and returns a request(body, signal) transport whose Put calls the parent's
@@ -15,7 +15,7 @@
 //   - DatastorePut libraryItem changes are FULL-ROW replacements, not patches: preserving
 //     existing metadata means echoing the entire row back with only `state` modified.
 //   - state.timeOffset/duration are MILLISECONDS; flaggedWatched > 0 marks movies watched;
-//     series timesWatched counts watched episodes; state.watched is the per-episode bitfield
+//     state.watched is the per-episode bitfield
 //     "{videoId}:{length}:{base64(zlib-deflate(bits))}" indexed by the series' videos sorted
 //     (season, episode, released); state.video_id/season/episode/timeOffset form the single
 //     per-series resume slot.
@@ -23,8 +23,18 @@
 //     the row immediately before the Put, and verifies the saved row with an exact readback.
 import type { MigrationWriteResult, WatchStateDestination, WatchStatePatch, WatchStateRecord } from './types.ts'
 import { canonicalWatchIdentity, hasSavedWatchState, sourceTime, watchFingerprint } from './records.ts'
-import { decodeWatchedBitfield, encodeWatchedBitfield } from '../watched-bitfield.ts'
-import { migrationStage, WatchMigrationError } from './failures.ts'
+import { skippedNoIdRowsNote } from './source-stremio.ts'
+import { decodeStremioVisibleIndices, encodeWatchedBitfield } from '../watched-bitfield.ts'
+import { isLiveLibraryRow } from '../stremio-liveness.ts'
+import { migrationStage, GlobalMatchFailure, WatchMigrationError } from './failures.ts'
+import { assertFreshChecks } from './prewrite-fresh.ts'
+import { UNSAFE_EPISODE_LIST } from '../stremio-bitfield-guard.ts'
+import { SeriesLookupRateLimitError } from '../series-batch-retry.ts'
+
+function retainRateLimit(error: unknown): null {
+    if (error instanceof SeriesLookupRateLimitError) throw error
+    return null
+}
 
 export interface StremioDestinationVideo {
     id: string
@@ -39,12 +49,14 @@ export interface StremioWatchDestinationOptions {
     subject: string
     scope: string
     /** Returns a transport pinned to the remote user verified at session creation; the runtime wrapper owns auth and identity re-checks. */
-    open(signal: AbortSignal): Promise<{ request(body: Record<string, unknown>, signal: AbortSignal): Promise<unknown> }>
-    /** Ordered-video provider (Cinemeta via the runtime wrapper); absent or ambiguous lists fail closed for episode writes. */
+    open(signal: AbortSignal): Promise<{ request(body: Record<string, unknown>, signal: AbortSignal, beforeDispatch?: () => void | Promise<void>): Promise<unknown> }>
+    /** Lists used for preview and for guarded writes. */
     seriesVideos?(id: string): Promise<StremioDestinationVideo[] | null>
+    readSeriesVideos?(id: string, type: string, signal?: AbortSignal): Promise<StremioDestinationVideo[] | null>
+    safeBitfieldVideos?(id: string, type: string, signal?: AbortSignal): Promise<{ videos: StremioDestinationVideo[]; fetchedAt: number; source: string } | null>
 }
 
-type DestinationRequest = (body: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>
+type DestinationRequest = (body: Record<string, unknown>, signal: AbortSignal, beforeDispatch?: () => void | Promise<void>) => Promise<unknown>
 
 const PROVIDER_ITEM_ID = /^(?:tt\d{5,}|tmdb:\d+)$/
 const MAX_LIBRARY_ITEMS = 10_000
@@ -104,16 +116,17 @@ interface DestinationRow {
     state: Record<string, unknown>
 }
 
-function parseDestinationRow(entry: unknown): DestinationRow {
-    if (!isRecord(entry)) throw new Error('Stremio returned a malformed library item; refusing to guess.')
+/** Null means the row has no usable id (junk other tools can leave behind): it can never be matched or written, so callers skip it. */
+function parseDestinationRow(entry: unknown): DestinationRow | null {
+    if (!isRecord(entry)) return null
     const id = entry._id
-    if (typeof id !== 'string' || !id) throw new Error('Stremio returned a malformed library item; refusing to guess.')
+    if (typeof id !== 'string' || !id) return null
     return {
         raw: entry,
         id,
         name: typeof entry.name === 'string' && entry.name ? entry.name : id,
         kind: entry.type === 'movie' ? 'movie' : entry.type === 'series' || entry.type === 'anime' ? 'series' : null,
-        removed: entry.removed === true,
+        removed: !isLiveLibraryRow(entry),
         state: isRecord(entry.state) ? entry.state : {},
     }
 }
@@ -134,9 +147,9 @@ async function recordFingerprint(scope: string, row: Record<string, unknown>, ep
 
 interface SeriesVideoSlot {
     id: string
-    season: number
-    episode: number
-    released: string
+    season?: number | null
+    episode?: number | null
+    released?: string | null
 }
 
 interface StremioSeriesIndex {
@@ -149,67 +162,39 @@ function seasonEpisodeKey(season: number, episode: number): string {
     return `${season}:${episode}`
 }
 
-/**
- * Normalizes a raw video list into the write index space. Anything that makes the ordering
- * ambiguous fails closed: duplicate video ids, two videos sharing (season, episode) — the
- * (season, episode, released) sort could then depend on data we do not have — or entries
- * without integer season/episode numbers, whose index position stremio-core never defines.
- */
 function normalizeSeriesVideos(list: unknown): StremioSeriesIndex | null {
     if (!Array.isArray(list) || list.length === 0) return null
-    const videos: SeriesVideoSlot[] = []
-    for (const entry of list) {
-        if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id) return null
-        const season = intOrUndefined(entry.season)
-        const episode = intOrUndefined(entry.episode)
-        if (season === undefined || episode === undefined) return null
-        videos.push({ id: entry.id, season, episode, released: typeof entry.released === 'string' ? entry.released : '' })
-    }
-    const seenIds = new Set<string>()
-    const seenEpisodes = new Set<string>()
-    for (const video of videos) {
-        if (seenIds.has(video.id)) return null
-        seenIds.add(video.id)
-        const key = seasonEpisodeKey(video.season, video.episode)
-        if (seenEpisodes.has(key)) return null
-        seenEpisodes.add(key)
-    }
-    videos.sort((a, b) => a.season - b.season || a.episode - b.episode || a.released.localeCompare(b.released))
+    const videos = list as SeriesVideoSlot[]
+    if (videos.some(video => !isRecord(video) || typeof video.id !== 'string' || !video.id)) return null
     const bySeasonEpisode = new Map<string, number>()
+    const ambiguous = new Set<string>()
     const byVideoId = new Map<string, number>()
     videos.forEach((video, index) => {
-        bySeasonEpisode.set(seasonEpisodeKey(video.season, video.episode), index)
+        if (byVideoId.has(video.id)) return
         byVideoId.set(video.id, index)
+        if (Number.isSafeInteger(video.season) && Number.isSafeInteger(video.episode)) {
+            const key = seasonEpisodeKey(video.season!, video.episode!)
+            if (bySeasonEpisode.has(key)) ambiguous.add(key)
+            else bySeasonEpisode.set(key, index)
+        }
     })
+    for (const key of ambiguous) bySeasonEpisode.delete(key)
+    if (byVideoId.size !== videos.length) return null
     return { order: videos, bySeasonEpisode, byVideoId }
 }
 
 type SeriesBits = { kind: 'none' } | { kind: 'bits'; indices: number[] } | { kind: 'unprovable' }
 
-/**
- * Interprets state.watched against the verified index space. A non-empty string that decodes
- * to zero bits is NOT proven empty (decode returns [] even for corrupt compression), flags or
- * counts without any bitfield are not proven empty either, and any anchor/bit that does not
- * resolve inside the list makes the row unprovable. 'unprovable' always fails closed.
- */
 async function readSeriesBits(state: Record<string, unknown>, index: StremioSeriesIndex): Promise<SeriesBits> {
     const watched = state.watched
     if (typeof watched !== 'string' || watched === '') {
         if ((finiteNumber(state.flaggedWatched) ?? 0) > 0) return { kind: 'unprovable' }
-        if ((finiteNumber(state.timesWatched) ?? 0) > 0) return { kind: 'unprovable' }
         return { kind: 'none' }
     }
-    const decoded = await decodeWatchedBitfield(watched)
-    if (decoded === null || decoded.watchedIndices.length === 0) return { kind: 'unprovable' }
-    if (!index.byVideoId.has(decoded.videoId)) return { kind: 'unprovable' }
-    const indices: number[] = []
-    for (const value of decoded.watchedIndices) {
-        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value >= index.order.length) return { kind: 'unprovable' }
-        if (!indices.includes(value)) indices.push(value)
-    }
-    const timesWatched = finiteNumber(state.timesWatched)
-    if (timesWatched !== null && timesWatched > 0 && timesWatched !== indices.length) return { kind: 'unprovable' }
-    return { kind: 'bits', indices }
+    const anchor = watched.split(':').slice(0, -2).join(':')
+    if (!index.byVideoId.has(anchor)) return { kind: 'unprovable' }
+    const indices = await decodeStremioVisibleIndices(watched, index.order)
+    return indices === null ? { kind: 'unprovable' } : { kind: 'bits', indices }
 }
 
 type SlotStatus = 'absent' | 'target' | 'other' | 'unverified'
@@ -276,8 +261,48 @@ function candidateRowIds(record: WatchStateRecord): string[] {
     return ids
 }
 
+/**
+ * lastWatched is one date per library row and only ever moves forward. A movie takes the
+ * newest exact date the patch carries; a series takes it only for the resume episode.
+ */
+function plannedLastWatched(existing: unknown, patch: WatchStatePatch, scope: 'movie' | 'series'): string | null {
+    if (scope === 'series' && patch.positionMs === undefined && patch.resumeSlot !== true) return null
+    const times: number[] = []
+    if (patch.watched === true) {
+        const time = epochMs(patch.playedAt)
+        if (time !== null) times.push(time)
+    }
+    if (patch.positionMs !== undefined) {
+        const time = epochMs(patch.resumePlayedAt !== undefined ? patch.resumePlayedAt : patch.playedAt)
+        if (time !== null) times.push(time)
+    }
+    if (times.length === 0) return null
+    const newest = Math.max(...times)
+    const current = epochMs(existing)
+    return current !== null && newest <= current ? null : new Date(newest).toISOString()
+}
+
+/**
+ * Stremio devices pull a library row only when its _mtime is newer than the copy they hold,
+ * so a real change must advance _mtime. Continue Watching sorts by _mtime, so it moves only as far
+ * as the watch date requires: just past the stored value, or to a newer exact lastWatched.
+ */
+function stampedRow(base: Record<string, unknown>, state: Record<string, unknown>): Record<string, unknown> {
+    const previous = typeof base._mtime === 'string' ? Date.parse(base._mtime) : Number.NaN
+    const watched = typeof state.lastWatched === 'string' ? Date.parse(state.lastWatched) : Number.NaN
+    const floor = Number.isFinite(previous) ? previous + 1 : Date.now()
+    const next = Math.min(Number.isFinite(watched) ? Math.max(floor, watched) : floor, Math.max(floor, Date.now()))
+    return { ...base, state, _mtime: new Date(next).toISOString() }
+}
+
+function createdMtime(state: Record<string, unknown>, now: string): string {
+    const watched = typeof state.lastWatched === 'string' ? Date.parse(state.lastWatched) : Number.NaN
+    return Number.isFinite(watched) && watched <= Date.parse(now) ? new Date(watched).toISOString() : now
+}
+
 interface EpisodeWriteCheck {
     patch: WatchStatePatch
+    lastWatched?: string | null
     index: StremioSeriesIndex
     season: number
     episode: number
@@ -293,12 +318,12 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
     const capabilities: WatchStateDestination['capabilities'] = {
         watched: true,
         resume: true,
-        dates: false,
+        dates: true,
         counts: false,
         combined: false,
         notes: [
             'Stremio keeps one resume point per series: resume points for different episodes of the same series cannot be combined or replaced.',
-            'Stremio stores no per-episode watch dates or play counts, so original dates and counts cannot be copied.',
+            'Stremio stores no per-episode watch dates or play counts: it keeps one last-watched date per title, only ever moved forward, and exact dates are copied only for movies and the resume episode.',
             'Watched episodes are merged into the destination series row; other watched episodes, the resume point and all library fields are preserved.',
             'Stremio offers no compare-and-swap: every write re-reads the row immediately before saving and verifies it by reading it back.',
         ],
@@ -306,16 +331,18 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
     const rowLocks = new Map<string, Promise<unknown>>()
     const ownWrites = new Map<string, { fingerprint: string; episodes: Map<string, { watched?: true; positionMs?: number }> }>()
     const seriesIndexCache = new Map<string, Promise<StremioSeriesIndex | null>>()
+    const plannedLists = new Map<string, { source: string; hash: string }>()
     let inventoryPromise: Promise<Map<string, DestinationRow>> | null = null
 
-    const seriesIndexFor = (rowId: string): Promise<StremioSeriesIndex | null> => {
+    const seriesIndexFor = (rowId: string, type = 'series', signal?: AbortSignal): Promise<StremioSeriesIndex | null> => {
         const cached = seriesIndexCache.get(rowId)
         if (cached !== undefined) return cached
         const promise = (async () => {
-            if (!options.seriesVideos) return null
+            if (!options.readSeriesVideos) return null
             try {
-                return normalizeSeriesVideos(await options.seriesVideos(rowId))
+                return normalizeSeriesVideos(await options.readSeriesVideos(rowId, type, signal))
             } catch {
+                signal?.throwIfAborted()
                 return null
             }
         })()
@@ -330,16 +357,28 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
                 signal.throwIfAborted()
                 const result = await request({ collection: 'libraryItem', all: true }, signal)
                 signal.throwIfAborted()
-                const entries = libraryEntries(result)
+                let entries: unknown[]
+                try { entries = libraryEntries(result) } catch (error) {
+                    throw new GlobalMatchFailure(error instanceof Error && error.message ? error.message : 'The destination library could not be read.')
+                }
                 if (entries.length > MAX_LIBRARY_ITEMS) {
-                    throw new Error(`The destination library exceeded ${MAX_LIBRARY_ITEMS.toLocaleString()} items, so matches cannot be verified safely.`)
+                    throw new GlobalMatchFailure(`The destination library exceeded ${MAX_LIBRARY_ITEMS.toLocaleString()} items, so matches cannot be verified safely.`)
                 }
                 const rows = new Map<string, DestinationRow>()
+                let skippedNoId = 0
                 for (const entry of entries) {
-                    if (entry === null || entry === undefined) continue
                     const row = parseDestinationRow(entry)
-                    if (rows.has(row.id)) throw new Error('Stremio returned duplicate library rows; refusing to guess.')
+                    if (row === null) {
+                        skippedNoId++
+                        continue
+                    }
+                    if (rows.has(row.id)) throw new GlobalMatchFailure('Stremio returned duplicate library rows; refusing to guess.')
                     rows.set(row.id, row)
+                }
+                // Surfaced through the plan notes: the destination capabilities array is
+                // read only after the resolves that build this inventory.
+                if (skippedNoId > 0 && !capabilities.notes.includes(skippedNoIdRowsNote(skippedNoId))) {
+                    capabilities.notes.push(skippedNoIdRowsNote(skippedNoId))
                 }
                 return rows
             })()
@@ -357,15 +396,26 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
         for (const entry of libraryEntries(result)) {
             if (entry === null || entry === undefined) continue
             const row = parseDestinationRow(entry)
+            // An exact read must never treat a malformed answer as absence: that would turn
+            // the full-row write into a replacement of an existing row.
+            if (row === null) throw new Error('Stremio returned a malformed library item; refusing to guess.')
             if (row.id === rowId) rows.push(row)
         }
         if (rows.length > 1) throw new Error('Stremio returned duplicate rows for this title; refusing to guess.')
         return rows.length === 1 ? rows[0] : null
     })
 
-    const putRow = async (request: DestinationRequest, row: Record<string, unknown>, signal: AbortSignal): Promise<void> => {
+    const putRow = async (request: DestinationRequest, checkedAt: number, row: Record<string, unknown>, signal: AbortSignal, listFetchedAt?: number, revalidate?: () => Promise<void>): Promise<void> => {
+        const assertReady = () => {
+            assertFreshChecks(checkedAt)
+            if (listFetchedAt !== undefined && (Date.now() < listFetchedAt || Date.now() - listFetchedAt > 300_000)) throw new Error(UNSAFE_EPISODE_LIST)
+            if (revalidate) return revalidate().then(() => assertFreshChecks(checkedAt))
+        }
+        assertFreshChecks(checkedAt)
         signal.throwIfAborted()
-        const result = await migrationStage('write', () => request({ type: 'DatastorePut', collection: 'libraryItem', changes: [row] }, signal))
+        // The transport awaits headers and a pacer reservation before the fetch; the
+        // guard re-runs through beforeDispatch immediately before the write leaves.
+        const result = await migrationStage('write', () => request({ type: 'DatastorePut', collection: 'libraryItem', changes: [row] }, signal, assertReady))
         // The official API returns { success: true }; some compatible transports return
         // a bare true. An acknowledgement only permits the mandatory readback below.
         if (result !== true && !(isRecord(result) && result.success === true)) throw new WatchMigrationError({ stage: 'write', reason: 'acknowledgement' }, 'Stremio did not confirm the library update.')
@@ -461,7 +511,7 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
         }
     }
 
-    const createTargets = async (record: WatchStateRecord): Promise<WatchStateRecord[]> => {
+    const createTargets = async (record: WatchStateRecord, signal: AbortSignal): Promise<WatchStateRecord[]> => {
         const rowId = candidateRowIds(record).find(id => PROVIDER_ITEM_ID.test(id))
         if (rowId === undefined) return []
         if (record.type === 'movie') {
@@ -484,7 +534,7 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
         if (record.type === 'episode' && record.season !== undefined && record.episode !== undefined) {
             const identity = canonicalWatchIdentity('episode', rowId, record.season, record.episode)
             if (identity === null) return []
-            const index = await seriesIndexFor(rowId)
+            const index = await seriesIndexFor(rowId, 'series', signal)
             if (index === null || !index.bySeasonEpisode.has(seasonEpisodeKey(record.season, record.episode))) return []
             return [{
                 id: `episode:${rowId}:${record.season}:${record.episode}`,
@@ -516,7 +566,7 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
             const row = inventory.get(rowId)
             if (row !== undefined) matched.set(rowId, row)
         }
-        if (matched.size === 0) return createTargets(record)
+        if (matched.size === 0) return createTargets(record, resolveSignal)
         const views: WatchStateRecord[] = []
         for (const row of matched.values()) {
             if (record.type === 'movie') {
@@ -525,7 +575,7 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
                 if (row.removed || row.kind !== 'series' || record.season === undefined || record.episode === undefined) {
                     views.push(await mismatchView(row, record))
                 } else {
-                    views.push(await episodeView(row, await seriesIndexFor(row.id), record.season, record.episode))
+                    views.push(await episodeView(row, await seriesIndexFor(row.id, typeof row.raw.type === 'string' ? row.raw.type : 'series', resolveSignal), record.season, record.episode))
                 }
             } else {
                 views.push(await mismatchView(row, record))
@@ -538,7 +588,8 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
         readback: DestinationRow,
         patch: WatchStatePatch,
         baseline: DestinationRow | null,
-        createdRow: Record<string, unknown> | null
+        createdRow: Record<string, unknown> | null,
+        lastWatched: string | null = null
     ): Promise<WatchStateRecord> => {
         if (readback.removed || readback.kind !== 'movie') throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         const state = readback.state
@@ -547,6 +598,7 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
             if (finiteNumber(state.timeOffset) !== patch.positionMs) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
             if (patch.durationMs !== undefined && finiteNumber(state.duration) !== patch.durationMs) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         }
+        if (lastWatched !== null && epochMs(state.lastWatched) !== Date.parse(lastWatched)) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         if (baseline !== null) {
             if (readback.id !== baseline.id || readback.name !== baseline.name) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         } else if (createdRow !== null) {
@@ -557,6 +609,7 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
             if (patch.watched === true) written.add('flaggedWatched')
             if (patch.positionMs !== undefined) written.add('timeOffset')
             if (patch.positionMs !== undefined && patch.durationMs !== undefined) written.add('duration')
+            if (lastWatched !== null) written.add('lastWatched')
             for (const field of STATE_FIELDS) {
                 if (!written.has(field) && state[field] !== baseline.state[field]) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
             }
@@ -568,13 +621,15 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
         if (readback.removed || readback.kind !== 'series') throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         if (readback.id !== check.prewrite.id || readback.name !== check.prewrite.name) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         const written = new Set<string>()
+        if (check.lastWatched) {
+            written.add('lastWatched')
+            if (epochMs(readback.state.lastWatched) !== Date.parse(check.lastWatched)) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
+        }
         if (check.patch.watched === true) {
             written.add('watched')
-            written.add('timesWatched')
             const bits = await readSeriesBits(readback.state, check.index)
             if (bits.kind !== 'bits' || bits.indices.length !== check.expectedBits.length) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
             for (const bit of bits.indices) if (!check.expectedBits.includes(bit)) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
-            if (finiteNumber(readback.state.timesWatched) !== check.expectedBits.length) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         }
         if (check.patch.positionMs !== undefined) {
             written.add('video_id')
@@ -591,12 +646,12 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
             }
         }
         for (const field of STATE_FIELDS) {
-            if (!written.has(field) && readback.state[field] !== check.prewrite.state[field]) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
+            if (field !== 'timesWatched' && !written.has(field) && readback.state[field] !== check.prewrite.state[field]) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         }
         return episodeView(readback, check.index, check.season, check.episode)
     }
 
-    const createMovieRow = async (request: DestinationRequest, rowId: string, expected: WatchStateRecord, patch: WatchStatePatch, signal: AbortSignal): Promise<MigrationWriteResult> => {
+    const createMovieRow = async (request: DestinationRequest, checkedAt: number, rowId: string, expected: WatchStateRecord, patch: WatchStatePatch, signal: AbortSignal): Promise<MigrationWriteResult> => {
         if (!PROVIDER_ITEM_ID.test(rowId)) throw new Error(BAD_TARGET)
         const now = new Date().toISOString()
         const state: Record<string, unknown> = {}
@@ -605,13 +660,15 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
             state.timeOffset = patch.positionMs
             if (patch.durationMs !== undefined && Number.isSafeInteger(patch.durationMs) && patch.durationMs >= patch.positionMs) state.duration = patch.durationMs
         }
-        const row: Record<string, unknown> = { _id: rowId, name: expected.title || rowId, type: 'movie', poster: '', removed: false, temp: false, _ctime: now, _mtime: now, state }
-        await putRow(request, row, signal)
+        const lastWatched = plannedLastWatched(undefined, patch, 'movie')
+        if (lastWatched !== null) state.lastWatched = lastWatched
+        const row: Record<string, unknown> = { _id: rowId, name: expected.title || rowId, type: 'movie', poster: '', removed: false, temp: false, _ctime: now, _mtime: createdMtime(state, now), state }
+        await putRow(request, checkedAt, row, signal)
         await trackOwnWrite(rowId, row, null, patch.watched === true ? { watched: true } : { positionMs: patch.positionMs })
         signal.throwIfAborted()
         const readback = await readRow(request, rowId, signal, 'readback')
         if (readback === null) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
-        const view = await verifyMovieReadback(readback, patch, null, row)
+        const view = await verifyMovieReadback(readback, patch, null, row, lastWatched)
         return { status: 'applied', message: APPLIED_MESSAGE, record: view }
     }
 
@@ -620,11 +677,12 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
         signal.throwIfAborted()
         const fresh = await readRow(request, rowId, signal)
         signal.throwIfAborted()
+        const checkedAt = Date.now()
         const keptRecord = fresh === null ? undefined : await movieView(fresh)
         if (patch.watched !== undefined && patch.positionMs !== undefined) return { status: 'conflict', message: CANNOT_COMBINE, record: keptRecord }
         if (patch.watched === undefined && patch.positionMs === undefined) return { status: 'unchanged', message: NOTHING_SELECTED, record: keptRecord }
         if (patch.positionMs !== undefined && (!Number.isSafeInteger(patch.positionMs) || patch.positionMs <= 0)) return { status: 'conflict', message: BAD_RESUME, record: keptRecord }
-        if (fresh === null) return createMovieRow(request, rowId, expected, patch, signal)
+        if (fresh === null) return createMovieRow(request, checkedAt, rowId, expected, patch, signal)
         if (fresh.removed) return { status: 'conflict', message: REMOVED_ROW, record: keptRecord }
         if (fresh.kind !== 'movie') return { status: 'conflict', message: CHANGED_MESSAGE, record: keptRecord }
         const desired = (patch.watched === true && keptRecord !== undefined && keptRecord.watched === true)
@@ -644,18 +702,21 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
             state.timeOffset = patch.positionMs
             if (patch.durationMs !== undefined && Number.isSafeInteger(patch.durationMs) && patch.durationMs >= patch.positionMs) state.duration = patch.durationMs
         }
-        const row: Record<string, unknown> = { ...fresh.raw, state }
-        await putRow(request, row, signal)
+        const lastWatched = plannedLastWatched(fresh.state.lastWatched, patch, 'movie')
+        if (lastWatched !== null) state.lastWatched = lastWatched
+        const row = stampedRow(fresh.raw, state)
+        await putRow(request, checkedAt, row, signal)
         await trackOwnWrite(rowId, row, null, patch.watched === true ? { watched: true } : { positionMs: patch.positionMs })
         signal.throwIfAborted()
         const readback = await readRow(request, rowId, signal, 'readback')
         if (readback === null) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
-        const view = await verifyMovieReadback(readback, patch, fresh, null)
+        const view = await verifyMovieReadback(readback, patch, fresh, null, lastWatched)
         return { status: 'applied', message: APPLIED_MESSAGE, record: view }
     }
 
     const createEpisodeRow = async (
         request: DestinationRequest,
+        checkedAt: number,
         rowId: string,
         season: number,
         episode: number,
@@ -663,14 +724,17 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
         index: StremioSeriesIndex,
         expected: WatchStateRecord,
         patch: WatchStatePatch,
-        signal: AbortSignal
+        signal: AbortSignal,
+        listFetchedAt: number,
+        revalidate: () => Promise<void>,
     ): Promise<MigrationWriteResult> => {
         if (!PROVIDER_ITEM_ID.test(rowId)) throw new Error(BAD_TARGET)
         const now = new Date().toISOString()
         const state: Record<string, unknown> = {}
         if (patch.watched === true) {
             state.watched = await encodeWatchedBitfield([targetIndex], index.order)
-            state.timesWatched = 1
+            const visible = await decodeStremioVisibleIndices(state.watched as string, index.order)
+            if (!visible || visible.length !== 1 || index.order[visible[0]].id !== index.order[targetIndex].id) return { status: 'skipped', message: SERIES_UNPROVABLE }
         } else if (patch.positionMs !== undefined) {
             state.video_id = index.order[targetIndex].id
             state.season = season
@@ -678,16 +742,18 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
             state.timeOffset = patch.positionMs
             if (patch.durationMs !== undefined && Number.isSafeInteger(patch.durationMs) && patch.durationMs >= patch.positionMs) state.duration = patch.durationMs
         }
-        const row: Record<string, unknown> = { _id: rowId, name: expected.seriesTitle || expected.title || rowId, type: 'series', poster: '', removed: false, temp: false, _ctime: now, _mtime: now, state }
-        await putRow(request, row, signal)
+        const lastWatched = plannedLastWatched(undefined, patch, 'series')
+        if (lastWatched !== null) state.lastWatched = lastWatched
+        const row: Record<string, unknown> = { _id: rowId, name: expected.seriesTitle || expected.title || rowId, type: 'series', poster: '', removed: false, temp: false, _ctime: now, _mtime: createdMtime(state, now), state }
+        await putRow(request, checkedAt, row, signal, listFetchedAt, revalidate)
         await trackOwnWrite(rowId, row, seasonEpisodeKey(season, episode), patch.watched === true ? { watched: true } : { positionMs: patch.positionMs })
         signal.throwIfAborted()
         const readback = await readRow(request, rowId, signal, 'readback')
         if (readback === null || readback.removed || readback.kind !== 'series' || readback.id !== rowId || readback.name !== row.name) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
+        if (lastWatched !== null && epochMs(readback.state.lastWatched) !== Date.parse(lastWatched)) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         if (patch.watched === true) {
             const bits = await readSeriesBits(readback.state, index)
             if (bits.kind !== 'bits' || bits.indices.length !== 1 || bits.indices[0] !== targetIndex) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
-            if (finiteNumber(readback.state.timesWatched) !== 1) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
         } else if (patch.positionMs !== undefined) {
             if (readback.state.video_id !== index.order[targetIndex].id
                 || intOrUndefined(readback.state.season) !== season
@@ -698,25 +764,57 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
         return { status: 'applied', message: APPLIED_MESSAGE, record: await episodeView(readback, index, season, episode) }
     }
 
+    const preflight = async (record: WatchStateRecord, patch: WatchStatePatch, signal: AbortSignal): Promise<string | null> => {
+        if (record.type !== 'episode' || patch.watched !== true) return null
+        const rowId = candidateRowIds(record).find(id => PROVIDER_ITEM_ID.test(id))
+        if (!rowId) return UNSAFE_EPISODE_LIST
+        const inventory = await ensureInventory(signal)
+        const row = inventory.get(rowId)
+        const type = row ? row.raw.type : 'series'
+        if (typeof type !== 'string') return UNSAFE_EPISODE_LIST
+        const videos = await options.safeBitfieldVideos?.(rowId, type, signal).catch(error => { signal.throwIfAborted(); return retainRateLimit(error) })
+        signal.throwIfAborted()
+        const index = normalizeSeriesVideos(videos?.videos ?? null)
+        if (!index || !videos || !videos.source || !Number.isFinite(videos.fetchedAt) || Date.now() < videos.fetchedAt || Date.now() - videos.fetchedAt > 300_000) return UNSAFE_EPISODE_LIST
+        seriesIndexCache.set(rowId, Promise.resolve(index))
+        plannedLists.set(rowId, { source: videos.source, hash: await watchFingerprint(index.order.map(video => video.id)) })
+        return null
+    }
+
     const applyEpisode = async (rowId: string, season: number, episode: number, expected: WatchStateRecord, patch: WatchStatePatch, signal: AbortSignal): Promise<MigrationWriteResult> => {
-        const index = await seriesIndexFor(rowId)
         const episodeKey = seasonEpisodeKey(season, episode)
         const { request } = await migrationStage('identity', () => options.open(signal))
         signal.throwIfAborted()
+        const initial = await readRow(request, rowId, signal)
+        signal.throwIfAborted()
+        const type = initial ? initial.raw.type : 'series'
+        const videos = typeof type === 'string' ? await options.safeBitfieldVideos?.(rowId, type, signal).catch(error => { signal.throwIfAborted(); return retainRateLimit(error) }) : null
+        signal.throwIfAborted()
+        const index = normalizeSeriesVideos(videos?.videos ?? null)
+        if (index === null || !videos || !videos.source || !Number.isFinite(videos.fetchedAt) || Date.now() < videos.fetchedAt || Date.now() - videos.fetchedAt > 300_000) return { status: 'skipped', message: UNSAFE_EPISODE_LIST }
+        const initialHash = await watchFingerprint(index.order.map(video => video.id))
+        const planned = plannedLists.get(rowId)
+        if (planned && (planned.source !== videos.source || planned.hash !== initialHash)) return { status: 'skipped', message: UNSAFE_EPISODE_LIST }
+        const revalidate = async () => {
+            const latest = await options.safeBitfieldVideos?.(rowId, type as string, signal).catch(error => { signal.throwIfAborted(); return retainRateLimit(error) })
+            signal.throwIfAborted()
+            if (!latest || latest.source !== videos.source || Date.now() < latest.fetchedAt || Date.now() - latest.fetchedAt > 300_000 || await watchFingerprint(latest.videos.map(video => video.id)) !== initialHash) throw new Error(UNSAFE_EPISODE_LIST)
+        }
         const fresh = await readRow(request, rowId, signal)
         signal.throwIfAborted()
+        const checkedAt = Date.now()
+        if ((fresh ? fresh.raw.type : 'series') !== type) return { status: 'skipped', message: UNSAFE_EPISODE_LIST }
         const unready = async (message: string): Promise<MigrationWriteResult> => ({
             status: 'conflict',
             message,
             record: fresh === null ? undefined : await episodeView(fresh, index, season, episode),
         })
-        if (index === null) return unready(NO_EPISODE_ORDER)
         if (patch.watched !== undefined && patch.positionMs !== undefined) return unready(CANNOT_COMBINE)
         const positionMs = patch.positionMs
         if (positionMs !== undefined && (!Number.isSafeInteger(positionMs) || positionMs <= 0)) return unready(BAD_RESUME)
         const targetIndex = index.bySeasonEpisode.get(episodeKey)
         if (targetIndex === undefined) return unready(EPISODE_NOT_LISTED)
-        if (fresh === null) return createEpisodeRow(request, rowId, season, episode, targetIndex, index, expected, patch, signal)
+        if (fresh === null) return createEpisodeRow(request, checkedAt, rowId, season, episode, targetIndex, index, expected, patch, signal, videos.fetchedAt, revalidate)
         if (fresh.removed) return unready(REMOVED_ROW)
         if (fresh.kind !== 'series') return unready(CHANGED_MESSAGE)
         const bits = await readSeriesBits(fresh.state, index)
@@ -735,15 +833,22 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
                 return { status: 'applied', message: APPLIED_MESSAGE, record: verified }
             }
             if (slot === 'target' && slotOffset !== null) return unready(SAVED_UNSEEN)
-            const mergedBits = [...existingBits, targetIndex].sort((a, b) => a - b)
-            const state: Record<string, unknown> = { ...fresh.state, watched: await encodeWatchedBitfield(mergedBits, index.order), timesWatched: mergedBits.length }
-            const row: Record<string, unknown> = { ...fresh.raw, state }
-            await putRow(request, row, signal)
+            const expectedIds = new Set(existingBits.map(i => index.order[i].id))
+            expectedIds.add(index.order[targetIndex].id)
+            const mergedBits = index.order.flatMap((video, i) => expectedIds.has(video.id) ? [i] : [])
+            const watched = await encodeWatchedBitfield(mergedBits, index.order)
+            const visible = await decodeStremioVisibleIndices(watched, index.order)
+            if (!visible || visible.length !== expectedIds.size || visible.some(i => !expectedIds.has(index.order[i].id))) return unready(SERIES_UNPROVABLE)
+            const state: Record<string, unknown> = { ...fresh.state, watched }
+            const lastWatched = plannedLastWatched(fresh.state.lastWatched, patch, 'series')
+            if (lastWatched !== null) state.lastWatched = lastWatched
+            const row = stampedRow(fresh.raw, state)
+            await putRow(request, checkedAt, row, signal, videos.fetchedAt, revalidate)
             await trackOwnWrite(rowId, row, episodeKey, { watched: true })
             signal.throwIfAborted()
             const readback = await readRow(request, rowId, signal, 'readback')
             if (readback === null) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
-            const verified = await verifyEpisodeReadback(readback, { patch, index, season, episode, targetIndex, prewrite: fresh, expectedBits: mergedBits })
+            const verified = await verifyEpisodeReadback(readback, { patch, lastWatched, index, season, episode, targetIndex, prewrite: fresh, expectedBits: mergedBits })
             return { status: 'applied', message: APPLIED_MESSAGE, record: verified }
         }
         if (existingBits.includes(targetIndex)) return unready(SAVED_UNSEEN)
@@ -769,13 +874,15 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
             timeOffset: positionMs,
         }
         if (patch.durationMs !== undefined && Number.isSafeInteger(patch.durationMs) && patch.durationMs >= positionMs) state.duration = patch.durationMs
-        const row: Record<string, unknown> = { ...fresh.raw, state }
-        await putRow(request, row, signal)
+        const lastWatched = plannedLastWatched(fresh.state.lastWatched, patch, 'series')
+        if (lastWatched !== null) state.lastWatched = lastWatched
+        const row = stampedRow(fresh.raw, state)
+        await putRow(request, checkedAt, row, signal, videos.fetchedAt, revalidate)
         await trackOwnWrite(rowId, row, episodeKey, { positionMs })
         signal.throwIfAborted()
         const readback = await readRow(request, rowId, signal, 'readback')
         if (readback === null) throw new WatchMigrationError({ stage: 'verification', reason: 'state_mismatch' }, READBACK_FAILED)
-        const verified = await verifyEpisodeReadback(readback, { patch, index, season, episode, targetIndex, prewrite: fresh, expectedBits: existingBits })
+        const verified = await verifyEpisodeReadback(readback, { patch, lastWatched, index, season, episode, targetIndex, prewrite: fresh, expectedBits: existingBits })
         return { status: 'applied', message: APPLIED_MESSAGE, record: verified }
     }
 
@@ -791,5 +898,5 @@ export function createStremioWatchDestination(options: StremioWatchDestinationOp
         return result
     }
 
-    return { connectionId, label, subject, scope, capabilities, resolve, apply }
+    return { connectionId, label, subject, scope, capabilities, preflight, resolve, apply }
 }

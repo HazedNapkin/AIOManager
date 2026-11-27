@@ -1,6 +1,9 @@
 import path from 'path'
 import db from '../db.js'
+import { ensureKvHeadIndex } from '../lib/kv-head.js'
 import { DATA_DIR, isReadOnlyReplica } from '../config.js'
+import { ADMIN_TABLES } from '../admin/schema.js'
+import { registerTask } from '../lib/ops-metrics.js'
 import { domainLastRequestTime, globalHealthCache, proxyQueue, serverState } from '../state.js'
 
 export async function migrateKvStoreColumns(log = console) {
@@ -43,10 +46,13 @@ export async function initializeDatabase(fastify) {
 
         // Schedule VACUUM weekly instead of on every startup (prevents blocking request handling)
         const VACUUM_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000
+        let vacuumLastRunAt = null
+        registerTask('sqlite-vacuum', { label: 'Weekly SQLite VACUUM', intervalMs: VACUUM_INTERVAL_MS, lastRunAt: () => vacuumLastRunAt })
         const scheduleVacuum = () => {
             setTimeout(async () => {
                 try {
                     fastify.log.info({ category: 'Database' }, 'Running scheduled weekly VACUUM...')
+                    vacuumLastRunAt = Date.now()
                     await db.exec('VACUUM')
                     fastify.log.info({ category: 'Database' }, 'VACUUM complete.')
                 } catch (e) {
@@ -96,6 +102,7 @@ export async function initializeDatabase(fastify) {
         addon_list TEXT,
         active_url TEXT,
         webhook_url TEXT,
+        notify_enabled INTEGER,
         stabilization TEXT,
         is_active INTEGER DEFAULT 1,
         is_automatic INTEGER DEFAULT 1,
@@ -108,7 +115,9 @@ export async function initializeDatabase(fastify) {
         owner_sync_user TEXT,
         platform TEXT DEFAULT 'stremio',
         connection_id TEXT,
-        custom_check_urls TEXT DEFAULT NULL
+        connection_generation TEXT,
+        custom_check_urls TEXT DEFAULT NULL,
+        edited_at BIGINT
       );
 
 
@@ -128,9 +137,6 @@ export async function initializeDatabase(fastify) {
       CREATE INDEX IF NOT EXISTS idx_history_account_ts ON failover_history (account_id, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_history_rule_ts ON failover_history (rule_id, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_rules_account ON autopilot_rules (account_id);
-      CREATE INDEX IF NOT EXISTS idx_rules_active_check ON autopilot_rules (is_active, last_check, id);
-      CREATE INDEX IF NOT EXISTS idx_rules_active_id ON autopilot_rules (is_active, id);
-      CREATE INDEX IF NOT EXISTS idx_rules_worker_scan ON autopilot_rules (is_active, is_automatic, id);
 
       CREATE TABLE IF NOT EXISTS autopilot_rule_stats (
         rule_id TEXT PRIMARY KEY,
@@ -139,14 +145,17 @@ export async function initializeDatabase(fastify) {
         last_notification BIGINT,
         updated_at BIGINT
       );
-
-      CREATE INDEX IF NOT EXISTS idx_rule_stats_last_check ON autopilot_rule_stats (last_check);
     `
 
     await db.exec(schema)
+    // No query reads this index, and it made every Autopilot heartbeat rewrite an index entry.
+    await db.exec('DROP INDEX IF EXISTS idx_rule_stats_last_check')
 
     // New tables for v2.0 activity engine - created separately with migration guards
     // so a stale intermediate table from dev builds doesn't crash the entire exec()
+    // Columns of the table that unqualified statements resolve to, in whichever schema the connection uses.
+    const PG_TABLE_COLUMNS = 'SELECT attname AS column_name FROM pg_attribute WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped'
+
     async function ensureTable(tableName, createDdl, indexDdls, requiredColumns, addColumnDdls, pkColumns = []) {
         try {
             let tableExists = false
@@ -166,10 +175,7 @@ export async function initializeDatabase(fastify) {
                     }
                 }
             } else {
-                const rows = await db.query(
-                    `SELECT column_name FROM information_schema.columns WHERE table_name = $1 AND table_schema = 'public'`,
-                    [tableName]
-                )
+                const rows = await db.query(PG_TABLE_COLUMNS, [tableName])
                 tableExists = rows.length > 0
                 if (tableExists) {
                     const colNames = new Set(rows.map(r => r.column_name))
@@ -182,6 +188,15 @@ export async function initializeDatabase(fastify) {
             if (tableExists && missingColumns.length > 0) {
                 const missingPks = missingColumns.filter(c => pkColumns.includes(c))
                 if (missingPks.length > 0) {
+                    const sharesColumn = missingColumns.length < columnsToCheck.length
+                    const hasRows = await db.get(`SELECT 1 AS present FROM ${tableName} LIMIT 1`).then(r => !!r, () => true)
+                    if (hasRows || !sharesColumn) {
+                        const schema = db.type === 'sqlite'
+                            ? 'main'
+                            : (await db.get('SELECT n.nspname AS schema FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass($1)', [tableName]).catch(() => null))?.schema || 'unknown'
+                        fastify.log.error({ category: 'Database' }, `Table ${schema}.${tableName} lacks primary-key columns [${missingPks.join(', ')}] and ${hasRows ? 'has rows' : 'shares no column with AIOManager\'s table'}; it may belong to another app, so it was left untouched and ${tableName} was not set up.`)
+                        return
+                    }
                     fastify.log.warn({ category: 'Database' }, `${tableName} missing primary-key columns [${missingPks.join(', ')}]. Dropping and recreating (stale schema, no recoverable data).`)
                     await db.run(`DROP TABLE IF EXISTS ${tableName}`)
                     tableExists = false
@@ -216,15 +231,9 @@ export async function initializeDatabase(fastify) {
                 await db.exec(createDdl)
             }
 
-            if (db.type !== 'sqlite' && addColumnDdls) {
-                for (const ddl of Object.values(addColumnDdls)) {
-                    try {
-                        await db.run(ddl.replace(/\bADD COLUMN\b/i, 'ADD COLUMN IF NOT EXISTS'))
-                    } catch (e) {
-                        fastify.log.warn({ category: 'Database' }, `${tableName} idempotent column ensure failed: ${e.message}`)
-                    }
-                }
-            }
+            // PG note: missing columns are already migrated above via the guarded
+            // column check; SQLite has no ADD COLUMN IF NOT EXISTS, so
+            // no unconditional per-column ALTER pass is needed for either backend.
 
             for (const idx of indexDdls) {
                 try {
@@ -313,6 +322,7 @@ export async function initializeDatabase(fastify) {
         is_in_progress INTEGER,
         overall_time_watched BIGINT,
         mtime BIGINT,
+        time_watched BIGINT,
         source TEXT NOT NULL DEFAULT 'stremio',
         PRIMARY KEY (sync_user, account_id, item_id)
       );
@@ -331,6 +341,7 @@ export async function initializeDatabase(fastify) {
         is_in_progress: 'ALTER TABLE activity_snapshots ADD COLUMN is_in_progress INTEGER',
         overall_time_watched: 'ALTER TABLE activity_snapshots ADD COLUMN overall_time_watched BIGINT',
         mtime: 'ALTER TABLE activity_snapshots ADD COLUMN mtime BIGINT',
+        time_watched: 'ALTER TABLE activity_snapshots ADD COLUMN time_watched BIGINT',
         source: 'ALTER TABLE activity_snapshots ADD COLUMN source TEXT NOT NULL DEFAULT \'stremio\'',
     }, ['sync_user', 'account_id', 'item_id'])
 
@@ -344,7 +355,8 @@ export async function initializeDatabase(fastify) {
         updated_at BIGINT,
         connection_id TEXT,
         canonical_connection_id TEXT,
-        credential_type TEXT DEFAULT 'stremio'
+        credential_type TEXT DEFAULT 'stremio',
+        connection_generation TEXT
       );
     `, [
         `CREATE INDEX IF NOT EXISTS idx_creds_sync_user ON server_credentials (sync_user)`,
@@ -360,6 +372,7 @@ export async function initializeDatabase(fastify) {
         connection_id: 'ALTER TABLE server_credentials ADD COLUMN connection_id TEXT',
         canonical_connection_id: 'ALTER TABLE server_credentials ADD COLUMN canonical_connection_id TEXT',
         credential_type: 'ALTER TABLE server_credentials ADD COLUMN credential_type TEXT DEFAULT \'stremio\'',
+        connection_generation: 'ALTER TABLE server_credentials ADD COLUMN connection_generation TEXT',
     }, ['id'])
 
     await ensureTable('account_api_keys', `
@@ -395,8 +408,9 @@ export async function initializeDatabase(fastify) {
         updated_at: 'ALTER TABLE account_canonical_addons ADD COLUMN updated_at BIGINT',
     }, ['account_id'])
 
-    // Pull-mode Hydra apps (backendless, e.g. Fusion) register on connect so they surface as
-    // connection cards with a last-seen time. AIOManager never pushes to them; they pull.
+    // Hydra apps register on connect so they surface as connection cards with a last-seen time.
+    // Role evidence: last_pull_at is set only by successful pull reads, last_push_at only by a
+    // successful reinstall. Rows with neither stay unclassified and keep the legacy card.
     await ensureTable('hydra_subscribers', `
       CREATE TABLE IF NOT EXISTS hydra_subscribers (
         id TEXT PRIMARY KEY,
@@ -405,7 +419,9 @@ export async function initializeDatabase(fastify) {
         name TEXT,
         logo TEXT,
         created_at BIGINT NOT NULL,
-        last_seen_at BIGINT
+        last_seen_at BIGINT,
+        last_pull_at BIGINT,
+        last_push_at BIGINT
       );
     `, [
         `CREATE INDEX IF NOT EXISTS idx_hydra_subs_account ON hydra_subscribers (account_id, sync_user)`,
@@ -413,6 +429,8 @@ export async function initializeDatabase(fastify) {
         name: 'ALTER TABLE hydra_subscribers ADD COLUMN name TEXT',
         logo: 'ALTER TABLE hydra_subscribers ADD COLUMN logo TEXT',
         last_seen_at: 'ALTER TABLE hydra_subscribers ADD COLUMN last_seen_at BIGINT',
+        last_pull_at: 'ALTER TABLE hydra_subscribers ADD COLUMN last_pull_at BIGINT',
+        last_push_at: 'ALTER TABLE hydra_subscribers ADD COLUMN last_push_at BIGINT',
     }, ['id'])
 
     const metadataKeysCreateDdl = db.type === 'postgres'
@@ -575,20 +593,51 @@ export async function initializeDatabase(fastify) {
 
     try {
         if (db.type === 'postgres') {
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration is_active: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS addon_list TEXT`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration addon_list: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS active_url TEXT`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration active_url: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS webhook_url TEXT`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration webhook_url: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS is_automatic INTEGER DEFAULT 1`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration is_automatic: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS stabilization TEXT`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration stabilization: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS last_notification BIGINT`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration last_notification: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS name TEXT`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration name: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS cooldown_ms INTEGER`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration cooldown_ms: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS message_template TEXT`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration message_template: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS owner_sync_user TEXT`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration owner_sync_user: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'stremio'`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration platform: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS connection_id TEXT`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration connection_id: ${e?.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS custom_check_urls TEXT DEFAULT NULL`) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration custom_check_urls: ${e?.message}`) }
+            // Legacy column migration. On current schemas every column below already
+            // exists (the CREATE TABLE above includes them all), so check once per
+            // table instead of issuing 14 no-op ALTER round trips on every boot.
+            // The ALTERs keep IF NOT EXISTS so a concurrently booting replica of
+            // this process cannot fail on the check-then-add gap; if the column
+            // read itself fails we fall back to running every ALTER unguarded.
+            const ruleColNames = await db.query(
+                PG_TABLE_COLUMNS, ['autopilot_rules']
+            ).then(rows => new Set(rows.map(r => r.column_name))).catch(() => null)
+            // The ALTERs below act on whatever search_path resolves, so read that relation's declared types; 25 is the built-in text OID.
+            const plainTextRuleColumns = await db.query(
+                `SELECT attname FROM pg_attribute WHERE attrelid = to_regclass('autopilot_rules') AND attnum > 0 AND NOT attisdropped AND atttypid = 25`
+            ).then(rows => new Set(rows.map(r => r.attname))).catch(() => new Set())
+            const ruleColumnAdds = [
+                ['is_active', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1`],
+                ['last_check', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS last_check BIGINT`],
+                ['addon_list', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS addon_list TEXT`],
+                ['active_url', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS active_url TEXT`],
+                ['webhook_url', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS webhook_url TEXT`],
+                ['is_automatic', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS is_automatic INTEGER DEFAULT 1`],
+                ['stabilization', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS stabilization TEXT`],
+                ['last_notification', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS last_notification BIGINT`],
+                ['name', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS name TEXT`],
+                ['cooldown_ms', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS cooldown_ms INTEGER`],
+                ['message_template', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS message_template TEXT`],
+                ['owner_sync_user', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS owner_sync_user TEXT`],
+                ['platform', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'stremio'`],
+                ['connection_id', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS connection_id TEXT`],
+                ['connection_generation', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS connection_generation TEXT`],
+                ['custom_check_urls', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS custom_check_urls TEXT DEFAULT NULL`],
+                ['notify_enabled', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS notify_enabled INTEGER`],
+            ]
+            for (const [ruleCol, ruleAddDdl] of ruleColumnAdds) {
+                if (ruleColNames?.has(ruleCol)) continue
+                try { await db.run(ruleAddDdl) } catch (e) { if (!String(e?.message).includes('already exists')) fastify.log.warn({ category: 'Database' }, `PG migration ${ruleCol}: ${e?.message}`) }
+            }
+
+            // edited_at is stamped only by user rule saves (the engine never writes it); existing
+            // rows start from their last updated_at so current orphans age out from here.
+            if (!ruleColNames?.has('edited_at')) {
+                try {
+                    await db.run(`ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS edited_at BIGINT`)
+                    await db.run(`UPDATE autopilot_rules SET edited_at = updated_at WHERE edited_at IS NULL`)
+                } catch (e) { fastify.log.warn({ category: 'Database' }, `PG migration edited_at: ${e.message}`) }
+            }
 
             try {
                 const platformBackfill = await db.run(`UPDATE autopilot_rules SET platform = 'stremio' WHERE platform IS NULL`)
@@ -600,21 +649,48 @@ export async function initializeDatabase(fastify) {
             // Migration: Ensure columns are TEXT/VARCHAR for encrypted strings, not JSONB
             // We use try/catch to avoid aborting if the types are already correct
             // Using explicit casting (USING column::TEXT) ensures stability if columns were manually tweaked
-            try { await db.run(`ALTER TABLE autopilot_rules ALTER COLUMN priority_chain TYPE TEXT USING priority_chain::TEXT`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ALTER COLUMN addon_list TYPE TEXT USING addon_list::TEXT`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
-            try { await db.run(`ALTER TABLE autopilot_rules ALTER COLUMN stabilization TYPE TEXT USING stabilization::TEXT`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            if (!plainTextRuleColumns.has('priority_chain')) {
+                try { await db.run(`ALTER TABLE autopilot_rules ALTER COLUMN priority_chain TYPE TEXT USING priority_chain::TEXT`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            }
+            if (!plainTextRuleColumns.has('addon_list')) {
+                try { await db.run(`ALTER TABLE autopilot_rules ALTER COLUMN addon_list TYPE TEXT USING addon_list::TEXT`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            }
+            if (!plainTextRuleColumns.has('stabilization')) {
+                try { await db.run(`ALTER TABLE autopilot_rules ALTER COLUMN stabilization TYPE TEXT USING stabilization::TEXT`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            }
 
-            try { await db.run(`ALTER TABLE kv_store ADD COLUMN IF NOT EXISTS content_hash TEXT`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
-            try { await db.run(`ALTER TABLE kv_store ADD COLUMN IF NOT EXISTS content_hint TEXT`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
-            try { await db.run(`ALTER TABLE kv_store ADD COLUMN IF NOT EXISTS credential_epoch INTEGER NOT NULL DEFAULT 1`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            // Same guarded check as autopilot_rules above: current schemas already
+            // carry all three columns; only legacy databases pay the ALTER cost.
+            const kvColNames = await db.query(
+                PG_TABLE_COLUMNS, ['kv_store']
+            ).then(rows => new Set(rows.map(r => r.column_name))).catch(() => null)
+            const kvColumnAdds = [
+                ['content_hash', `ALTER TABLE kv_store ADD COLUMN IF NOT EXISTS content_hash TEXT`],
+                ['content_hint', `ALTER TABLE kv_store ADD COLUMN IF NOT EXISTS content_hint TEXT`],
+                ['credential_epoch', `ALTER TABLE kv_store ADD COLUMN IF NOT EXISTS credential_epoch INTEGER NOT NULL DEFAULT 1`],
+            ]
+            for (const [kvCol, kvAddDdl] of kvColumnAdds) {
+                if (kvColNames?.has(kvCol)) continue
+                try { await db.run(kvAddDdl) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            }
 
-            try { await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_owner ON autopilot_rules (owner_sync_user)`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            // These indexes sit on migration-added columns (is_active, last_check,
+            // is_automatic): creating them in the top schema exec crashed boot on
+            // databases that predate the columns (#17). They are created here,
+            // after the column adds, idempotently.
+            try { await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_active_check ON autopilot_rules (is_active, last_check, id)`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
             try { await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_active_id ON autopilot_rules (is_active, id)`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
             try { await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_worker_scan ON autopilot_rules (is_active, is_automatic, id)`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            try { await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_owner ON autopilot_rules (owner_sync_user)`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
             try { await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_platform ON autopilot_rules (platform)`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
             try { await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_connection ON autopilot_rules (connection_id)`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
 
-            try { await db.run(`ALTER TABLE failover_history ADD COLUMN IF NOT EXISTS latency_ms INTEGER`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            const fhColNames = await db.query(
+                PG_TABLE_COLUMNS, ['failover_history']
+            ).then(rows => new Set(rows.map(r => r.column_name))).catch(() => null)
+            if (!fhColNames?.has('latency_ms')) {
+                try { await db.run(`ALTER TABLE failover_history ADD COLUMN IF NOT EXISTS latency_ms INTEGER`) } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            }
 
             try {
                 const pruned = await db.run(`DELETE FROM account_api_keys a USING account_api_keys b WHERE a.sync_user = b.sync_user AND a.api_key_hash = b.api_key_hash AND a.ctid < b.ctid`)
@@ -676,6 +752,12 @@ export async function initializeDatabase(fastify) {
                 await db.run(`ALTER TABLE autopilot_rules ADD COLUMN is_active INTEGER DEFAULT 1`)
                 fastify.log.info({ category: 'Database' }, 'Migrated: Added is_active column to autopilot_rules')
             }
+            // autopilot_rules.last_check is a legacy mirror; the live value is autopilot_rule_stats.last_check.
+            const hasLastCheck = tableInfo.some(col => col.name === 'last_check')
+            if (!hasLastCheck) {
+                await db.run(`ALTER TABLE autopilot_rules ADD COLUMN last_check BIGINT`)
+                fastify.log.info({ category: 'Database' }, 'Migrated: Added last_check column to autopilot_rules')
+            }
             const hasMessageTemplate = tableInfo.some(col => col.name === 'message_template')
             if (!hasMessageTemplate) {
                 await db.run(`ALTER TABLE autopilot_rules ADD COLUMN message_template TEXT`)
@@ -696,10 +778,25 @@ export async function initializeDatabase(fastify) {
                 await db.run(`ALTER TABLE autopilot_rules ADD COLUMN connection_id TEXT`)
                 fastify.log.info({ category: 'Database' }, 'Migrated: Added connection_id column to autopilot_rules')
             }
+            const hasConnectionGeneration = tableInfo.some(col => col.name === 'connection_generation')
+            if (!hasConnectionGeneration) {
+                await db.run(`ALTER TABLE autopilot_rules ADD COLUMN connection_generation TEXT`)
+                fastify.log.info({ category: 'Database' }, 'Migrated: Added connection_generation column to autopilot_rules')
+            }
             const hasCustomCheckUrls = tableInfo.some(col => col.name === 'custom_check_urls')
             if (!hasCustomCheckUrls) {
                 await db.run(`ALTER TABLE autopilot_rules ADD COLUMN custom_check_urls TEXT DEFAULT NULL`)
                 fastify.log.info({ category: 'Database' }, 'Migrated: Added custom_check_urls column to autopilot_rules')
+            }
+            const hasNotifyEnabled = tableInfo.some(col => col.name === 'notify_enabled')
+            if (!hasNotifyEnabled) {
+                await db.run(`ALTER TABLE autopilot_rules ADD COLUMN notify_enabled INTEGER`)
+                fastify.log.info({ category: 'Database' }, 'Migrated: Added notify_enabled column to autopilot_rules')
+            }
+            if (!tableInfo.some(col => col.name === 'edited_at')) {
+                await db.run(`ALTER TABLE autopilot_rules ADD COLUMN edited_at BIGINT`)
+                await db.run(`UPDATE autopilot_rules SET edited_at = updated_at WHERE edited_at IS NULL`)
+                fastify.log.info({ category: 'Database' }, 'Migrated: Added edited_at column to autopilot_rules')
             }
             if (!hasPlatform) {
                 try {
@@ -710,12 +807,19 @@ export async function initializeDatabase(fastify) {
                 } catch (e) { fastify.log.warn({ category: 'Database' }, `SQLite migration platform backfill: ${e.message}`) }
             }
             await migrateKvStoreColumns(fastify.log)
+            await ensureKvHeadIndex(fastify.log)
             const fhTableInfo = await db.query(`PRAGMA table_info(failover_history)`)
             const hasLatencyMs = fhTableInfo.some(col => col.name === 'latency_ms')
             if (!hasLatencyMs) {
                 await db.run(`ALTER TABLE failover_history ADD COLUMN latency_ms INTEGER`)
                 fastify.log.info({ category: 'Database' }, 'Migrated: Added latency_ms column to failover_history')
             }
+            // Same as the Postgres branch: these indexes sit on migration-added
+            // columns, so they run after the column adds above, not in the top
+            // schema exec (boot crash on pre-column databases, #17).
+            try {
+                await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_active_check ON autopilot_rules (is_active, last_check, id)`)
+            } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
             try {
                 await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_active_id ON autopilot_rules (is_active, id)`)
             } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
@@ -730,6 +834,13 @@ export async function initializeDatabase(fastify) {
             } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
             try {
                 await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_connection ON autopilot_rules (connection_id)`)
+            } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            // Per-owner summaries read only these columns; without the indexes SQLite walks each row's stored addon list to reach them.
+            try {
+                await db.run(`CREATE INDEX IF NOT EXISTS idx_rules_owner_summary ON autopilot_rules (owner_sync_user, account_id, id, edited_at, updated_at, platform, connection_id)`)
+            } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
+            try {
+                await db.run(`CREATE INDEX IF NOT EXISTS idx_canonical_addons_owner_summary ON account_canonical_addons (sync_user, account_id, updated_at)`)
             } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
             try {
                 const pruned = await db.run(`DELETE FROM account_api_keys WHERE rowid NOT IN (SELECT MAX(rowid) FROM account_api_keys GROUP BY sync_user, api_key_hash)`)
@@ -749,15 +860,17 @@ export async function initializeDatabase(fastify) {
             if (db.type === 'postgres') {
                 await db.run(`
                     INSERT INTO autopilot_rule_stats (rule_id, stabilization, last_check, last_notification, updated_at)
-                    SELECT id, stabilization, last_check, last_notification, updated_at
-                    FROM autopilot_rules
+                    SELECT r.id, r.stabilization, r.last_check, r.last_notification, r.updated_at
+                    FROM autopilot_rules r
+                    WHERE NOT EXISTS (SELECT 1 FROM autopilot_rule_stats s WHERE s.rule_id = r.id)
                     ON CONFLICT (rule_id) DO NOTHING
                 `)
             } else {
                 await db.run(`
                     INSERT OR IGNORE INTO autopilot_rule_stats (rule_id, stabilization, last_check, last_notification, updated_at)
-                    SELECT id, stabilization, last_check, last_notification, updated_at
-                    FROM autopilot_rules
+                    SELECT r.id, r.stabilization, r.last_check, r.last_notification, r.updated_at
+                    FROM autopilot_rules r
+                    WHERE NOT EXISTS (SELECT 1 FROM autopilot_rule_stats s WHERE s.rule_id = r.id)
                 `)
             }
             const afterCount = await db.get(`SELECT COUNT(*) as c FROM autopilot_rule_stats`)
@@ -770,35 +883,9 @@ export async function initializeDatabase(fastify) {
         }
 
         try {
-            const credsCount = await db.get(`SELECT COUNT(*) as c FROM server_credentials`)
-            if (Number(credsCount?.c || 0) === 0) {
-                const rules = await db.query(
-                    `SELECT DISTINCT r.account_id, r.auth_key, r.owner_sync_user FROM autopilot_rules r WHERE r.auth_key IS NOT NULL AND r.owner_sync_user IS NOT NULL`
-                )
-                let credsSeeded = 0
-                for (const rule of rules) {
-                    try {
-                        const credId = `${rule.owner_sync_user}:${rule.account_id}`
-                        if (db.type === 'postgres') {
-                            await db.run(
-                                `INSERT INTO server_credentials (id, sync_user, account_id, auth_key, updated_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO UPDATE SET auth_key = EXCLUDED.auth_key, updated_at = EXCLUDED.updated_at`,
-                                [credId, rule.owner_sync_user, rule.account_id, rule.auth_key, Date.now()]
-                            )
-                        } else {
-                            await db.run(
-                                `INSERT OR REPLACE INTO server_credentials (id, sync_user, account_id, auth_key, updated_at) VALUES ($1, $2, $3, $4, $5)`,
-                                [credId, rule.owner_sync_user, rule.account_id, rule.auth_key, Date.now()]
-                            )
-                        }
-                        credsSeeded++
-                    } catch (e) {
-                        fastify.log.warn({ category: 'Database' }, `Credential backfill failed for ${rule.account_id}: ${e.message}`)
-                    }
-                }
-                if (credsSeeded > 0) {
-                    fastify.log.info({ category: 'Database' }, `Server Credentials: backfilled ${credsSeeded} accounts from autopilot rules.`)
-                }
-            }
+            const { seeded, skipped } = await backfillServerCredentialsFromRules(db)
+            if (seeded > 0) fastify.log.info({ category: 'Database' }, `Server Credentials: backfilled ${seeded} accounts from autopilot rules.`)
+            if (skipped > 0) fastify.log.warn({ category: 'Database' }, `Server Credentials: skipped ${skipped} rule credentials whose id is already held by another workspace.`)
         } catch (credsBackfillErr) {
             fastify.log.warn({ category: 'Database' }, `Server Credentials backfill warning: ${credsBackfillErr.message}`)
         }
@@ -812,12 +899,18 @@ export async function initializeDatabase(fastify) {
             }
             try {
                 await db.run(`CREATE INDEX IF NOT EXISTS idx_creds_connection ON server_credentials (connection_id)`)
-                await db.run(`CREATE INDEX IF NOT EXISTS idx_creds_type_updated ON server_credentials (credential_type, updated_at DESC, id ASC)`)
+                // idx_creds_type_updated is owned by the ensureTable('server_credentials')
+                // index list above (byte-identical DDL); re-issuing it here was a second
+                // no-op round trip on every boot.
             } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
         } catch (e) { fastify.log.warn({ category: 'Database' }, `Migration step failed: ${e.message}`) }
     } catch (migrationErr) {
         fastify.log.warn({ category: 'Database' }, `Migration warning: ${migrationErr.message}`)
     }
+
+    await db.run("DELETE FROM server_credentials WHERE credential_type = 'realstream'")
+    const { invalidateConnectionCache } = await import('../providers/reconciler.js')
+    invalidateConnectionCache()
 
     const recCacheCreateDdl = db.type === 'postgres'
         ? `CREATE TABLE IF NOT EXISTS recommendation_cache (
@@ -909,6 +1002,50 @@ export async function initializeDatabase(fastify) {
         updated_at: `ALTER TABLE commands ADD COLUMN updated_at BIGINT NOT NULL DEFAULT 0`,
     }, ['id'])
 
+    // Deleted-account guard for rule and credential writes; keep DDL in sync with migrations/004_account_server_tombstones.sql.
+    await ensureTable('account_server_tombstones', `CREATE TABLE IF NOT EXISTS account_server_tombstones (
+            sync_user TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            deleted_at BIGINT NOT NULL DEFAULT 0,
+            PRIMARY KEY (sync_user, account_id)
+        );`, [], ['sync_user', 'account_id', 'deleted_at'], {
+        deleted_at: `ALTER TABLE account_server_tombstones ADD COLUMN deleted_at BIGINT NOT NULL DEFAULT 0`,
+    }, ['sync_user', 'account_id'])
+
+    // Per-account addon action identity (latest install and acknowledged delete per url); keep DDL in sync with migrations/007_account_addon_actions.sql.
+    await ensureTable('account_addon_actions', `CREATE TABLE IF NOT EXISTS account_addon_actions (
+            sync_user TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            url_key TEXT NOT NULL,
+            install_transport_url TEXT NOT NULL DEFAULT '',
+            last_install_at BIGINT,
+            last_delete_at BIGINT,
+            install_seq INTEGER NOT NULL DEFAULT 0,
+            delete_seq INTEGER NOT NULL DEFAULT 0,
+            delete_token TEXT,
+            PRIMARY KEY (sync_user, account_id, url_key)
+        );`, [], ['sync_user', 'account_id', 'url_key', 'install_transport_url', 'last_install_at', 'last_delete_at', 'install_seq', 'delete_seq', 'delete_token'], {
+        url_key: `ALTER TABLE account_addon_actions ADD COLUMN url_key TEXT NOT NULL DEFAULT ''`,
+        install_transport_url: `ALTER TABLE account_addon_actions ADD COLUMN install_transport_url TEXT NOT NULL DEFAULT ''`,
+        last_install_at: `ALTER TABLE account_addon_actions ADD COLUMN last_install_at BIGINT`,
+        last_delete_at: `ALTER TABLE account_addon_actions ADD COLUMN last_delete_at BIGINT`,
+        install_seq: `ALTER TABLE account_addon_actions ADD COLUMN install_seq INTEGER NOT NULL DEFAULT 0`,
+        delete_seq: `ALTER TABLE account_addon_actions ADD COLUMN delete_seq INTEGER NOT NULL DEFAULT 0`,
+        delete_token: `ALTER TABLE account_addon_actions ADD COLUMN delete_token TEXT`,
+    }, ['sync_user', 'account_id', 'url_key'])
+
+    // Shared Cinemeta metadata cache (public catalog data, no user columns); keep DDL in sync with migrations/008_cinemeta_meta_cache.sql.
+    await ensureTable('cinemeta_meta_cache', `CREATE TABLE IF NOT EXISTS cinemeta_meta_cache (
+            imdb_id TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            payload ${db.type === 'postgres' ? 'BYTEA' : 'BLOB'},
+            fetched_at BIGINT NOT NULL,
+            PRIMARY KEY (imdb_id, media_type)
+        );`, [
+        `CREATE INDEX IF NOT EXISTS idx_cinemeta_meta_cache_fetched ON cinemeta_meta_cache (fetched_at)`,
+    ], ['imdb_id', 'media_type', 'status', 'payload', 'fetched_at'], null, ['imdb_id', 'media_type'])
+
     // Remembered-device credentials; keep DDL in sync with migrations/003_device_credentials.sql.
     const deviceCredentialsDdl = db.type === 'postgres'
         ? `CREATE TABLE IF NOT EXISTS device_credentials (
@@ -949,6 +1086,11 @@ export async function initializeDatabase(fastify) {
         credential_epoch: `ALTER TABLE device_credentials ADD COLUMN credential_epoch INTEGER NOT NULL DEFAULT 1`,
     }, ['id'])
 
+    // Dashboard tables; keep DDL in sync with migrations/006_admin.sql.
+    for (const table of ADMIN_TABLES) {
+        await ensureTable(table.name, table.ddl, table.indexes, table.columns, table.addColumns || null, table.pk)
+    }
+
     try {
         const MIGRATION_KEY = 'migration:activity_season_clamp_v1'
         const done = await db.get(`SELECT key FROM kv_store WHERE key = $1`, [MIGRATION_KEY])
@@ -975,7 +1117,7 @@ export async function initializeDatabase(fastify) {
             await db.pragma('wal_checkpoint(TRUNCATE)')
             fastify.log.info({ category: 'Database' }, 'Startup: WAL checkpoint completed - cleared stale locks.')
         } else if (db.type === 'postgres') {
-            await db.run(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction' AND pid <> pg_backend_pid() AND usename = current_user`).catch((e) => { fastify.log.warn({ category: 'Database' }, `pg_terminate_backend cleanup failed: ${e.message}`) })
+            await db.run(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction' AND pid <> pg_backend_pid() AND usename = current_user AND application_name = current_setting('application_name') AND application_name <> ''`).catch((e) => { fastify.log.warn({ category: 'Database' }, `pg_terminate_backend cleanup failed: ${e.message}`) })
             fastify.log.info({ category: 'Database' }, 'Startup: Cleared stale PostgreSQL transactions.')
         }
         serverState.isWorkerRunning = false
@@ -998,4 +1140,32 @@ export async function initializeDatabase(fastify) {
         fastify.log.warn({ category: 'Database' }, `Startup cleanup warning: ${cleanupErr.message}`)
     }
     return dbPath
+}
+
+// Seeds account-level credentials from rules into an empty table; a joined id held by another workspace is skipped, never updated.
+export async function backfillServerCredentialsFromRules(db) {
+    const credsCount = await db.get('SELECT COUNT(*) as c FROM server_credentials')
+    if (Number(credsCount?.c || 0) !== 0) return { seeded: 0, skipped: 0 }
+    const rules = await db.query(
+        `SELECT DISTINCT r.account_id, r.auth_key, r.owner_sync_user FROM autopilot_rules r WHERE r.auth_key IS NOT NULL AND r.owner_sync_user IS NOT NULL AND (r.platform IS NULL OR r.platform = 'stremio')`
+    )
+    const existing = db.type === 'postgres' ? 'server_credentials.' : ''
+    let seeded = 0
+    let skipped = 0
+    for (const rule of rules) {
+        const credId = `${rule.owner_sync_user}:${rule.account_id}`
+        try {
+            const result = await db.run(
+                `INSERT INTO server_credentials (id, sync_user, account_id, auth_key, updated_at) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (id) DO UPDATE SET auth_key = excluded.auth_key, updated_at = excluded.updated_at
+                 WHERE ${existing}sync_user = excluded.sync_user`,
+                [credId, rule.owner_sync_user, rule.account_id, rule.auth_key, Date.now()]
+            )
+            if (result?.changes) seeded++
+            else skipped++
+        } catch (e) {
+            console.warn(`[Database] Credential backfill failed for ${rule.account_id}: ${e.message}`)
+        }
+    }
+    return { seeded, skipped }
 }

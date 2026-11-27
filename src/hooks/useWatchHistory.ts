@@ -1,16 +1,26 @@
-import { useMemo, useState, useEffect, useDeferredValue, useCallback, useRef } from 'react'
-import { useWatchEventStore } from '@/store/watchEventStore'
+import { useMemo, useState, useEffect, useDeferredValue, useRef } from 'react'
+import { useWatchEventStore, filterTombstonedEvents } from '@/store/watchEventStore'
 import { useLibraryCache } from '@/store/libraryCache'
 import { useAccountStore } from '@/store/accountStore'
 import { ActivityItem, SavedEpisodesSummary } from '@/types/activity'
-import { getLocalDayKey, getEpisodeIdentity, fetchCinemetaDetail, historyEntryToActivityItem } from '@/lib/activity-utils'
+import { getEpisodeIdentity, historyEntryToActivityItem } from '@/lib/activity-utils'
+import { fetchCinemetaSlimResult } from '@/lib/cinemeta-cache'
+import { resolveUnrecordedEpisodes } from '@/lib/episode-resolution'
 import { summarizeSavedEpisodes } from '@/lib/imported-watch-state'
 import { useJellyfinActivity, type MediaReadIssue } from '@/hooks/useJellyfinActivity'
-import { mergeMediaHistory, mergeMediaItems } from '@/lib/jellyfin/activity'
+import { activityNowStatus, collapseImportedCopies, mergeMediaHistory, mergeMediaItems } from '@/lib/jellyfin/activity'
 import { reconcileRailProgress } from '@/lib/rail-progress'
 import { trace } from '@/lib/trace'
 import { usePacedValue } from '@/hooks/usePacedValue'
+import { hasSeriesEventIdentity } from '@/lib/watch-event-cap'
 import { isUnresolvedActivityName } from '@/lib/activity-metadata-overlay'
+import { collapseHistoryEvents } from '@/lib/watch-history-collapse'
+import { newestLiveOverlayEventIds, liveOverlayIdentityMatches } from '@/lib/watch-history-live-overlay'
+import { canonicalEpisodeIdentity, tmdbAliasVersion, aliasDeletedAt } from '@/lib/activity-id-alias'
+import { stremioConnectionsOf, stremioScopeResolver } from '@/lib/connection-identity'
+import { dedupWatchEntries } from '@/lib/watch-history-final-dedup'
+import { createWorkspaceResetSubscription } from '@/lib/workspace-reset-subscription'
+import { removedAccountLabels } from '@/lib/removed-account-label'
 
 const GENRE_CACHE_STORAGE_KEY = 'aio-genre-map-v1'
 let _genreCache: Map<string, string[]> | null = null
@@ -23,16 +33,140 @@ let _genreCache: Map<string, string[]> | null = null
 // the final state immediately, so partial results stay usable and incremental
 // single-change publications outside a load are unaffected.
 const HISTORY_LOAD_PACE_MS = 1200
+const GENRE_RETRY_BASE_MS = 30_000
+const GENRE_RETRY_MAX_MS = 300_000
+const GENRE_GIVE_UP_AFTER = 4
+const GENRE_SKIPPED_RETRY_MS = 60_000
+// Exhausted titles get one visible probe per window so a mounted history can recover.
+const GENRE_EXHAUSTED_PROBE_MS = 10 * 60_000
 const NO_WATCH_EVENTS: ReturnType<typeof useWatchEventStore.getState>['events'] = []
 const NO_LIBRARY_ITEMS: ReturnType<typeof useLibraryCache.getState>['items'] = []
 const NO_HISTORY_ACCOUNTS: ReturnType<typeof useAccountStore.getState>['accounts'] = []
 const NO_DELETED_EVENT_KEYS: ReturnType<typeof useWatchEventStore.getState>['deletedEventKeys'] = {}
+const NO_MEDIA_HISTORY: ActivityItem[] = []
+const NO_SAVED_EPISODES: SavedEpisodeIndex = new Map()
+
+type WatchEvents = ReturnType<typeof useWatchEventStore.getState>['events']
+type HistoryAccounts = ReturnType<typeof useAccountStore.getState>['accounts']
+type ScopeOf = (accountId: string, sourceConnectionId?: string) => string
+type SavedEpisodeIndex = Map<string, Array<{ season?: number; episode?: number }>>
+interface HistoryIdentity { accounts: HistoryAccounts; ctxOf: ScopeOf }
+interface DerivedHistory { history: HistoryEntry[]; inProgress: ActivityItem[]; hasEventLog: boolean }
+
+const NO_HISTORY_IDENTITY: HistoryIdentity = { accounts: NO_HISTORY_ACCOUNTS, ctxOf: stremioScopeResolver(NO_HISTORY_ACCOUNTS) }
+
+let historyIdentityCache: { accounts: HistoryAccounts; key: string; value: HistoryIdentity } | null = null
+let savedEpisodeIndexCache: { events: WatchEvents; key: string; ctxOf: ScopeOf; value: SavedEpisodeIndex } | null = null
+let derivedHistoryCache: { deps: unknown[]; value: DerivedHistory } | null = null
+let combinedHistoryCache: { deps: unknown[]; genreMap: Map<string, string[]>; value: HistoryEntry[] } | null = null
+
+export function resetWatchHistoryCaches(): void {
+    historyIdentityCache = null
+    savedEpisodeIndexCache = null
+    derivedHistoryCache = null
+    combinedHistoryCache = null
+    workspaceSubscription.release()
+}
+
+const workspaceSubscription = createWorkspaceResetSubscription(resetWatchHistoryCaches, import.meta.hot)
+
+function historyIdentityOf(accounts: HistoryAccounts): HistoryIdentity {
+    const cached = historyIdentityCache
+    if (cached?.accounts === accounts) return cached.value
+    const key = JSON.stringify(accounts.map(a => [a.id, a.name, a.email, a.primaryConnectionId, stremioConnectionsOf(a.connections).map(c => c.id)]))
+    const value = cached?.key === key ? cached.value : { accounts, ctxOf: stremioScopeResolver(accounts) }
+    historyIdentityCache = { accounts, key, value }
+    workspaceSubscription.ensure()
+    return value
+}
+
+// An episode counts as confirmed-watched when it is a bitfield recovery, carries the
+// positive per-episode flag (recordBackfillEpisodes stamps it onto real events the
+// verified bitfield covers), or measurably completed a known duration (>= 95%). Mere
+// watch time or aggregate counts never qualify: a 20% partial is not a completion.
+const isConfirmedSavedEpisode = (e: WatchEvents[number]): boolean => {
+    if (e.backfill) return true
+    if ((e.flaggedWatched ?? 0) > 0) return true
+    return e.duration > 0 && (e.time_watched || 0) >= 0.95 * e.duration
+}
+const hasValidEpisodeAnchor = (e: { season?: number; episode?: number }): boolean =>
+    e.season != null && e.episode != null
+    && Number.isInteger(e.season) && Number.isInteger(e.episode)
+    && e.episode > 0
+
+// Content key over every field the index derives from: identity plus WHY an event
+// counts (backfill detection, stamped flag, measured completion). Annotations land
+// without touching detected_ts, so the flag token is what forces the rebuild; plain
+// progress wiggle below the completion threshold never churns the key.
+function savedEpisodeContentKey(events: WatchEvents): string {
+    let k = ''
+    for (const e of events) {
+        if (!hasValidEpisodeAnchor(e)) continue
+        const id = `${e.id}|${e.accountId}|${e.sourceConnectionId ?? ''}|${e.itemId}|${e.season}|${e.episode}`
+        if (e.backfill) { k += `${id}:b:${e.detected_ts};`; continue }
+        if ((e.flaggedWatched ?? 0) > 0) { k += `${id}:f;`; continue }
+        if (e.duration > 0 && (e.time_watched || 0) >= 0.95 * e.duration) k += `${id}:m;`
+    }
+    return k
+}
+
+function savedEpisodeIndexOf(events: WatchEvents, ctxOf: ScopeOf): SavedEpisodeIndex {
+    const cached = savedEpisodeIndexCache
+    if (cached && cached.events === events && cached.ctxOf === ctxOf) return cached.value
+    const key = savedEpisodeContentKey(events)
+    let value = cached && cached.key === key && cached.ctxOf === ctxOf ? cached.value : null
+    if (!value) {
+        value = new Map()
+        for (const e of events) {
+            if (!hasValidEpisodeAnchor(e) || !isConfirmedSavedEpisode(e)) continue
+            const scopeKey = `${ctxOf(e.accountId, e.sourceConnectionId)}:${e.itemId}`
+            const arr = value.get(scopeKey)
+            if (arr) arr.push({ season: e.season, episode: e.episode })
+            else value.set(scopeKey, [{ season: e.season, episode: e.episode }])
+        }
+    }
+    savedEpisodeIndexCache = { events, key, ctxOf, value }
+    workspaceSubscription.ensure()
+    return value
+}
+
+function withGenres(entries: HistoryEntry[], genreMap: ReadonlyMap<string, string[]>): HistoryEntry[] {
+    return entries.map(entry => {
+        if (!entry.isFromEventLog) return entry
+        const genres = genreMap.get(entry.itemId)
+        return genres === entry.genres ? entry : { ...entry, genres }
+    })
+}
 
 /** Reference equality over a deps tuple (for the interrupted-render caches below). */
 function depsEqual(a: unknown[], b: unknown[]): boolean {
     if (a.length !== b.length) return false
     for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
     return true
+}
+
+const LIVE_SESSION_FRESH_MS = 120_000
+
+/**
+ * Continue Watching order: actively playing sessions, then paused live sessions and
+ * recently active progress, then everything else. Newest first within a tier; full
+ * ties (tier, timestamp) break on id so the order is deterministic across loads.
+ * Ordering only, nothing is dropped.
+ */
+export function orderContinueWatching(items: readonly ActivityItem[], now = Date.now()): ActivityItem[] {
+    const byId = (a: ActivityItem, b: ActivityItem) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    const ranked = items.map(item => {
+        const status = activityNowStatus(item, now)
+        const observation = item.mediaObservation
+        const liveAge = observation?.kind === 'live' ? now - (observation.reportedAt ?? observation.checkedAt) : NaN
+        const tier = status === 'playing' ? 0
+            : status === 'recent' || (liveAge >= -5_000 && liveAge < LIVE_SESSION_FRESH_MS) ? 1
+            : 2
+        const time = item.timestamp.getTime()
+        return { item, tier, time: Number.isFinite(time) ? time : 0 }
+    })
+    ranked.sort((a, b) => a.tier - b.tier || b.time - a.time || byId(a.item, b.item))
+    return ranked.map(entry => entry.item)
 }
 
 function loadGenreCache(): Map<string, string[]> {
@@ -93,11 +227,13 @@ export interface HistoryEntry {
     backfill?: boolean     // recovered from the watched-bitfield (synthetic timestamp)
     /** Imported saved watch state: no real watch dates; presented as saved state, never a dated watch. */
     importedSavedState?: boolean
+    timeApproximate?: boolean
     /** Verified saved-episode summary recovered from the watched bitfield (series aggregates). */
     savedEpisodes?: SavedEpisodesSummary
     genres?: string[]
 
-    // Live overlay (only set when this item is also in current library)
+    // Live overlay (only on the newest event of this play identity when it is also in the
+    // current library; live-only entries always carry it)
     liveProgress?: number
     liveWatched?: number
     liveEpisode?: string
@@ -106,6 +242,8 @@ export interface HistoryEntry {
 export interface WatchHistoryResult {
     refreshMedia: () => void
     mediaIssues: MediaReadIssue[]
+    /** True while Jellyfin media reads (head, archive, sessions) or their identity enrichment are in flight. */
+    mediaSettling: boolean
     history: HistoryEntry[]
     // Items currently in progress (timeOffset > 0, progress < 90) from live state
     inProgress: ActivityItem[]
@@ -113,8 +251,40 @@ export interface WatchHistoryResult {
     loading: boolean
 }
 
-export function useWatchHistory(accountId?: string, enabled = true): WatchHistoryResult {
-    const media = useJellyfinActivity(accountId, enabled)
+export interface WatchHistoryOptions {
+    /** Resolve missing genres from Cinemeta in the background. Default true; pages that never render genres opt out. */
+    genres?: boolean
+    /** Poll Jellyfin live sessions. Default true; pages that never show live playback opt out. */
+    sessions?: boolean
+    /** Jellyfin media reads (head, archive walks, sessions). Views that filter Jellyfin rows out opt out entirely. */
+    media?: boolean
+}
+
+/** Cinemeta ids whose genres still need fetching; empty when the crawl is opted out. */
+export function genreCrawlTargets(
+    events: ReadonlyArray<{ itemId?: string; type?: string }> | undefined,
+    genreMap: ReadonlyMap<string, string[]>,
+    genresEnabled: boolean,
+): { seen: Set<string>; needs: string[]; typeByItemId: Map<string, string | undefined> } {
+    const seen = new Set<string>()
+    const typeByItemId = new Map<string, string | undefined>()
+    if (!genresEnabled || !events || events.length === 0) return { seen, needs: [], typeByItemId }
+    for (const e of events) {
+        const id = e.itemId
+        if (id && id.startsWith('tt') && !seen.has(id)) {
+            seen.add(id)
+            typeByItemId.set(id, e.type)
+        }
+    }
+    return { seen, needs: [...seen].filter(id => !genreMap.has(id)), typeByItemId }
+}
+
+const NO_SESSION_POLL = { sessions: false } as const
+const DEFAULT_MEDIA_OPTIONS = {} as const
+
+export function useWatchHistory(accountId?: string, enabled = true, options?: WatchHistoryOptions): WatchHistoryResult {
+    const genresEnabled = options?.genres !== false
+    const media = useJellyfinActivity(accountId, enabled && options?.media !== false, options?.sessions === false ? NO_SESSION_POLL : DEFAULT_MEDIA_OPTIONS)
     const rawEvents = useWatchEventStore(s => enabled ? s.events : NO_WATCH_EVENTS)
     const rawLiveItems = useLibraryCache(s => enabled ? s.items : NO_LIBRARY_ITEMS)
     const loading = useLibraryCache(s => enabled && s.loading)
@@ -122,7 +292,8 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
     const deletedEventKeys = useWatchEventStore(s => enabled ? s.deletedEventKeys : NO_DELETED_EVENT_KEYS)
     // Ownership, canonical-login changes and deletions invalidate a paced snapshot
     // immediately. A delayed event array must never outlive its identity context.
-    const pacingScope = useMemo(() => [accounts, accountId, deletedEventKeys], [accounts, accountId, deletedEventKeys])
+    const historyIdentity = useMemo(() => enabled ? historyIdentityOf(accounts) : NO_HISTORY_IDENTITY, [enabled, accounts])
+    const pacingScope = useMemo(() => [historyIdentity, accountId, deletedEventKeys], [historyIdentity, accountId, deletedEventKeys])
     const pacedEvents = usePacedValue(rawEvents, HISTORY_LOAD_PACE_MS, loading, pacingScope)
     const historyInput = useMemo(() => ({ events: pacedEvents, liveItems: rawLiveItems, scope: pacingScope }), [pacedEvents, rawLiveItems, pacingScope])
     const deferredInput = useDeferredValue(historyInput)
@@ -130,78 +301,26 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
         ? deferredInput
         : { events: rawEvents, liveItems: rawLiveItems }
     const [genreMap, setGenreMap] = useState<Map<string, string[]>>(loadGenreCache)
+    const [genreRetryTick, setGenreRetryTick] = useState(0)
+    const genreFailuresRef = useRef(new Map<string, { count: number; nextAt: number }>())
 
     // Canonical-aware origin context: the CURRENT canonical login's items/events share the
     // bare account scope with legacy and server-merged canonical rows (so one watch never
     // shows twice), while every other login keeps its `accountId::connectionId` scope.
     // Post-promotion, the demoted login's frozen scopeKeys (rewritten by the migration)
-    // agree with this computation.
-    const canonicalStremioByAccount = useMemo(() => {
-        const m = new Map<string, string | undefined>()
-        for (const a of accounts) {
-            const native = (a.connections || []).filter(c => c.platform === 'stremio' && (c.connectionType == null || c.connectionType === 'native'))
-            m.set(a.id, native.find(c => c.id === a.primaryConnectionId)?.id ?? native[0]?.id)
-        }
-        return m
-    }, [accounts])
-    const ctxOf = useCallback((accountId: string, sourceConnectionId?: string) => {
-        if (!sourceConnectionId) return accountId
-        return sourceConnectionId !== canonicalStremioByAccount.get(accountId)
-            ? `${accountId}::${sourceConnectionId}`
-            : accountId
-    }, [canonicalStremioByAccount])
+    // agree with this computation. The legacy `${accountId}:stremio` marker is the
+    // attribution of a possibly removed login and never folds onto a stored connection.
+    const ctxOf = historyIdentity.ctxOf
 
-    const baseDerivationRef = useRef<{ deps: unknown[]; value: { history: HistoryEntry[]; inProgress: ActivityItem[]; hasEventLog: boolean } } | null>(null)
+    const baseDerivationRef = useRef<{ deps: unknown[]; value: DerivedHistory } | null>(null)
 
     // Verified saved-episode recoveries per series scope. Derived from the RAW event stream
     // (not the paced/deferred input): the aggregate live items arrive as soon as the library
-    // loads, while the paced events snapshot can lag a beat — deriving the index from the
+    // loads, while the paced events snapshot can lag a beat, so deriving the index from the
     // paced input would blank the counts on every load. The cache is keyed by backfill
     // content, so publications that don't touch backfill events reuse the same Map and never
     // re-run the big derivation below.
-    // An episode counts as confirmed-watched when it is a bitfield recovery, carries the
-    // positive per-episode flag (recordBackfillEpisodes stamps it onto real events the
-    // verified bitfield covers), or measurably completed a known duration (>= 95%). Mere
-    // watch time or aggregate counts never qualify — a 20% partial is not a completion.
-    const isConfirmedSavedEpisode = (e: typeof rawEvents[number]): boolean => {
-        if (e.backfill) return true
-        if ((e.flaggedWatched ?? 0) > 0) return true
-        return e.duration > 0 && (e.time_watched || 0) >= 0.95 * e.duration
-    }
-    const hasValidEpisodeAnchor = (e: { season?: number; episode?: number }): boolean =>
-        e.season != null && e.episode != null
-        && Number.isInteger(e.season) && Number.isInteger(e.episode)
-        && e.episode > 0
-    const buildSavedEpisodeIndex = (evs: typeof rawEvents) => {
-        const index = new Map<string, Array<{ season?: number; episode?: number }>>()
-        for (const e of evs) {
-            if (!hasValidEpisodeAnchor(e) || !isConfirmedSavedEpisode(e)) continue
-            const key = `${ctxOf(e.accountId, e.sourceConnectionId)}:${e.itemId}`
-            const arr = index.get(key)
-            if (arr) arr.push({ season: e.season, episode: e.episode })
-            else index.set(key, [{ season: e.season, episode: e.episode }])
-        }
-        return index
-    }
-    // Content key over every field the index derives from: identity plus WHY an event
-    // counts (backfill detection, stamped flag, measured completion). Annotations land
-    // without touching detected_ts, so the flag token is what forces the rebuild; plain
-    // progress wiggle below the completion threshold never churns the key.
-    const savedEpisodeContentKey = useMemo(() => {
-        let k = ''
-        for (const e of rawEvents) {
-            if (!hasValidEpisodeAnchor(e)) continue
-            if (e.backfill) { k += `${e.id}:b:${e.detected_ts};`; continue }
-            if ((e.flaggedWatched ?? 0) > 0) { k += `${e.id}:f;`; continue }
-            if (e.duration > 0 && (e.time_watched || 0) >= 0.95 * e.duration) k += `${e.id}:m;`
-        }
-        return k
-    }, [rawEvents])
-    const savedIndexCacheRef = useRef<{ key: string; ctx: typeof ctxOf; value: Map<string, Array<{ season?: number; episode?: number }>> } | null>(null)
-    if (!savedIndexCacheRef.current || savedIndexCacheRef.current.key !== savedEpisodeContentKey || savedIndexCacheRef.current.ctx !== ctxOf) {
-        savedIndexCacheRef.current = { key: savedEpisodeContentKey, ctx: ctxOf, value: buildSavedEpisodeIndex(rawEvents) }
-    }
-    const savedEpisodeEvents = savedIndexCacheRef.current.value
+    const savedEpisodeEvents = useMemo(() => enabled ? savedEpisodeIndexOf(rawEvents, ctxOf) : NO_SAVED_EPISODES, [enabled, rawEvents, ctxOf])
     const { history, inProgress, hasEventLog } = useMemo(() => {
         // Interrupted-render cache: concurrent React restarts in-progress deferred
         // renders when higher-priority store publications arrive mid-derivation,
@@ -210,9 +329,12 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
         // reference comparison instead of a second O(events + live items) derivation.
         // The body is a pure derivation of the deps, so an abandoned attempt's value
         // is exactly what the committed attempt produces for the same inputs.
-        const deps = [events, liveItems, accounts, accountId, genreMap, deletedEventKeys, savedEpisodeEvents]
-        const cached = baseDerivationRef.current
-        if (cached && depsEqual(cached.deps, deps)) return cached.value
+        const deps = [events, liveItems, historyIdentity, accountId, deletedEventKeys, savedEpisodeEvents, tmdbAliasVersion()]
+        const cached = [baseDerivationRef.current, derivedHistoryCache].find(entry => entry && depsEqual(entry.deps, deps))
+        if (cached) {
+            baseDerivationRef.current = cached
+            return cached.value
+        }
         const normalizeName = (s: string) => s.normalize('NFC').toLowerCase().replace(/[^a-z0-9]/g, '')
 
         const liveByAccountItem = new Map<string, ActivityItem>()
@@ -238,7 +360,7 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
             }
         }
 
-        const accountMeta = new Map(accounts.map((a, i) => [
+        const accountMeta = new Map(historyIdentity.accounts.map((a, i) => [
             a.id,
             {
                 name: a.name || a.email?.split('@')[0] || a.id || 'Unknown',
@@ -246,17 +368,11 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
             }
         ]))
 
-        const filteredEvents = (accountId
+        // Tombstones apply again at render: an alias learned after the delete still hides the sibling.
+        const filteredEvents = filterTombstonedEvents(accountId
             ? events.filter(e => e.accountId === accountId)
-            : events
-        ).filter(e => {
-            const isSeries = e.type === 'series' || e.type === 'anime' || e.type === 'episode'
-            if (!isSeries) return true
-            if (e.episode != null) return true
-            if (e.season != null) return true
-            if (e.video_id !== e.itemId) return true
-            return false
-        })
+            : events, deletedEventKeys
+        ).filter(hasSeriesEventIdentity)
 
         const dedupedEvents = Array.from(
             filteredEvents.reduce((map, e) => {
@@ -268,69 +384,22 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
             }, new Map<string, typeof filteredEvents[0]>()).values()
         )
 
-        const sessionEvents = Array.from(
-            dedupedEvents.reduce((map, event) => {
-                const episodeKey = getEpisodeIdentity(event.itemId, event.video_id, event.season, event.episode, event.type)
-                const key = `${ctxOf(event.accountId, event.sourceConnectionId)}:${episodeKey}:${getLocalDayKey(event.event_ts)}`
-                const existing = map.get(key)
-                if (
-                    !existing ||
-                    event.event_ts > existing.event_ts ||
-                    (event.event_ts === existing.event_ts && event.detected_ts > existing.detected_ts)
-                ) {
-                    map.set(key, event)
-                }
-                return map
-            }, new Map<string, (typeof dedupedEvents)[number]>()).values()
-        )
+        const seriesDedupedEvents = collapseHistoryEvents(dedupedEvents, ctxOf)
 
-        const EPISODE_DEDUP_WINDOW_MS = 172800000
-        type SessionEvent = (typeof sessionEvents)[number]
-
-        const seriesGroups = new Map<string, SessionEvent[]>()
-        const nonSeriesEvents: SessionEvent[] = []
-        for (const event of sessionEvents) {
-            const isSeries = event.type === 'series' || event.type === 'anime' || event.type === 'episode'
-            if (!isSeries) {
-                nonSeriesEvents.push(event)
-                continue
-            }
-            const episodeKey = getEpisodeIdentity(event.itemId, event.video_id, event.season, event.episode, event.type)
-            const key = `${ctxOf(event.accountId, event.sourceConnectionId)}:${episodeKey}`
-            const arr = seriesGroups.get(key)
-            if (arr) arr.push(event)
-            else seriesGroups.set(key, [event])
-        }
-
-        const seriesDeduped: SessionEvent[] = []
-        for (const arr of seriesGroups.values()) {
-            arr.sort((a, b) => a.event_ts - b.event_ts || a.detected_ts - b.detected_ts)
-            let kept: SessionEvent | null = null
-            for (const event of arr) {
-                if (kept === null) {
-                    kept = event
-                } else if (event.event_ts - kept.event_ts <= EPISODE_DEDUP_WINDOW_MS) {
-                    if (
-                        event.event_ts > kept.event_ts ||
-                        (event.event_ts === kept.event_ts && event.detected_ts > kept.detected_ts)
-                    ) {
-                        kept = event
-                    }
-                } else {
-                    seriesDeduped.push(kept)
-                    kept = event
-                }
-            }
-            if (kept) seriesDeduped.push(kept)
-        }
-
-        const seriesDedupedEvents = [...nonSeriesEvents, ...seriesDeduped]
+        // The live overlay mirrors the library's CURRENT row, so only the newest event of
+        // that exact play identity may borrow it (#85/F-01); historical rows keep their
+        // own event progress.
+        const newestLiveEventIds = newestLiveOverlayEventIds(seriesDedupedEvents, ctxOf)
+        const removedNames = removedAccountLabels(seriesDedupedEvents.map(e => e.accountId), id => accountMeta.has(id))
 
         const eventEntries: HistoryEntry[] = seriesDedupedEvents.map(event => {
             const ctx = ctxOf(event.accountId, event.sourceConnectionId)
             const live = liveByAccountItem.get(
                 `${ctx}:${getEpisodeIdentity(event.itemId, event.video_id, event.season, event.episode, event.type)}`
             )
+            const liveOverlay = live !== undefined && newestLiveEventIds.has(event.id) && liveOverlayIdentityMatches(event, live)
+                ? live
+                : undefined
             const meta = accountMeta.get(event.accountId)
             const duration = event.duration || live?.duration || 0
             const watchedProgress = event.time_watched || 0
@@ -344,7 +413,7 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
                 itemId: event.itemId,
                 video_id: event.video_id,
                 accountId: event.accountId,
-                accountName: meta?.name ?? event.accountId,
+                accountName: meta?.name ?? removedNames.get(event.accountId) ?? 'Removed account',
                 accountColorIndex: meta?.colorIndex ?? 0,
                 name: event.name,
                 type: event.type,
@@ -368,17 +437,17 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
                 source: event.source || live?.source || 'stremio',
                 sourceConnectionId: event.sourceConnectionId ?? live?.sourceConnectionId,
                 backfill: event.backfill,
-                genres: genreMap.get(event.itemId),
-                liveProgress: live?.progress,
-                liveWatched: live?.watched,
-                liveEpisode: live?.uniqueItemId,
+                genres: undefined,
+                liveProgress: liveOverlay?.progress,
+                liveWatched: liveOverlay?.watched,
+                liveEpisode: liveOverlay?.uniqueItemId,
             }
         })
 
         // Find live items not represented in the event log yet
         // (new items added since last diff, or first-run before any events)
         const eventItemIds = new Set(seriesDedupedEvents.map(e =>
-            `${ctxOf(e.accountId, e.sourceConnectionId)}:${getEpisodeIdentity(e.itemId, e.video_id, e.season, e.episode, e.type)}`
+            `${ctxOf(e.accountId, e.sourceConnectionId)}:${canonicalEpisodeIdentity(e.itemId, e.video_id, e.season, e.episode, e.type)}`
         ))
         const eventIdentityKeys = new Set<string>()
         for (const entry of seriesDedupedEvents) {
@@ -393,14 +462,14 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
             : liveItems
         ).filter(item => {
             const ctx = ctxOf(item.accountId, item.sourceConnectionId)
-            const deletedTs = deletedEventKeys[`${ctx}:${getEpisodeIdentity(item.itemId, item.uniqueItemId, item.season, item.episode, item.type)}`]
+            const deletedTs = aliasDeletedAt(deletedEventKeys, ctx, item.itemId, item.uniqueItemId, item.season, item.episode, item.type)
             if (deletedTs !== undefined && item.timestamp.getTime() <= deletedTs) {
                 trace('useWatchHistory', 'liveonly.tombstoned', { accountId: item.accountId, itemId: item.itemId, source: item.source, name: item.name, ts: item.timestamp.getTime(), deletedTs })
                 return false
             }
             if (item.source && item.source !== 'stremio') return true
             if (eventItemIds.has(
-                `${ctx}:${getEpisodeIdentity(item.itemId, item.uniqueItemId, item.season, item.episode, item.type)}`
+                `${ctx}:${canonicalEpisodeIdentity(item.itemId, item.uniqueItemId, item.season, item.episode, item.type)}`
             )) return false
             const name = normalizeName(item.name || '')
             if (name && item.episode != null && eventIdentityKeys.has(`${ctx}:${name}:${item.episode}`)) return false
@@ -451,29 +520,7 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
         const allEntries = [...eventEntries, ...liveOnlyEntries]
             .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
 
-        const finalDedup = new Map<string, HistoryEntry>()
-        for (const entry of allEntries) {
-            const normalizedName = normalizeName(entry.name || '')
-            const isSeries = entry.type === 'series' || entry.type === 'anime' || entry.type === 'episode'
-            const entryCtx = ctxOf(entry.accountId, entry.sourceConnectionId)
-            // Correlate platform duplicates within a watch day, preserving earlier watches.
-            const watchDay = entry.timestamp.toDateString()
-            const episodeKey = isSeries && entry.episode != null
-                ? `${entryCtx}:${watchDay}:${normalizedName}:${entry.season ?? 1}:${entry.episode}`
-                : `${entryCtx}:${watchDay}:${normalizedName}`
-
-            const existing = finalDedup.get(episodeKey)
-            if (!existing) {
-                finalDedup.set(episodeKey, entry)
-            } else {
-                const existingScore = (existing.progress || 0) + (existing.poster ? 50 : 0) + (existing.duration ? 50 : 0)
-                const newScore = (entry.progress || 0) + (entry.poster ? 50 : 0) + (entry.duration ? 50 : 0)
-                if (newScore > existingScore) {
-                    finalDedup.set(episodeKey, entry)
-                }
-            }
-        }
-        const dedupedList = Array.from(finalDedup.values())
+        const dedupedList = dedupWatchEntries(allEntries, ctxOf)
 
         const bestNamesByItemId = new Map<string, { name: string; poster?: string }>()
         for (const entry of dedupedList) {
@@ -506,7 +553,6 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
                 ? liveItems.filter(i => i.accountId === accountId)
                 : liveItems
             ).filter(i => i.isInProgress)
-                .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
                 .map(item => ({
                     ...item,
                     key: `${ctxOf(item.accountId, item.sourceConnectionId)}:${getEpisodeIdentity(item.itemId, item.uniqueItemId, item.season, item.episode, item.type)}`,
@@ -520,87 +566,154 @@ export function useWatchHistory(accountId?: string, enabled = true): WatchHistor
             hasEventLog: events.length > 0,
         }
         baseDerivationRef.current = { deps, value }
+        if (enabled) derivedHistoryCache = baseDerivationRef.current
         return value
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [events, liveItems, accounts, accountId, genreMap, deletedEventKeys, savedEpisodeEvents])
+    }, [enabled, events, liveItems, historyIdentity, accountId, deletedEventKeys, savedEpisodeEvents, ctxOf])
 
     useEffect(() => {
-        if (!events || events.length === 0) return
-        const seen = new Set<string>()
-        const typeByItemId = new Map<string, string | undefined>()
-        for (const e of events) {
-            const id = e.itemId
-            if (id && id.startsWith('tt') && !seen.has(id)) {
-                seen.add(id)
-                typeByItemId.set(id, e.type)
+        const { seen, needs: allNeeds, typeByItemId } = genreCrawlTargets(events, genreMap, genresEnabled)
+        const failures = genreFailuresRef.current
+        const startedAt = Date.now()
+        const visible = typeof document === 'undefined' || !document.hidden
+        const needsGenres: string[] = []
+        // Event publications may restart this effect while a retry is due in a
+        // hidden tab. New titles still follow discovery behaviour below.
+        for (const id of allNeeds) {
+            const failure = failures.get(id)
+            if (!failure) {
+                needsGenres.push(id)
+            } else if (visible && failure.nextAt <= startedAt) {
+                needsGenres.push(id)
             }
         }
-        const needsGenres = [...seen].filter(id => !genreMap.has(id))
-        if (needsGenres.length === 0) return
         let cancelled = false
-        const BATCH = 5
+        let retryTimer: ReturnType<typeof setTimeout> | undefined
+        let onVisible: (() => void) | undefined
+        const armRetry = () => {
+            let nextAt = Infinity
+            for (const id of allNeeds) {
+                const failure = failures.get(id)
+                if (failure) nextAt = Math.min(nextAt, failure.nextAt)
+            }
+            if (nextAt === Infinity) return
+            const fire = () => {
+                if (cancelled) return
+                if (typeof document !== 'undefined' && document.hidden) {
+                    onVisible = () => {
+                        if (document.hidden) return
+                        document.removeEventListener('visibilitychange', onVisible!)
+                        onVisible = undefined
+                        fire()
+                    }
+                    document.addEventListener('visibilitychange', onVisible)
+                    return
+                }
+                setGenreRetryTick(t => t + 1)
+            }
+            retryTimer = setTimeout(fire, Math.max(0, nextAt - Date.now()))
+        }
+        if (needsGenres.length === 0) {
+            armRetry()
+            return () => {
+                cancelled = true
+                if (retryTimer) clearTimeout(retryTimer)
+                if (onVisible) document.removeEventListener('visibilitychange', onVisible)
+            }
+        }
+        const BATCH = 100
         const results = new Map<string, string[]>()
         const failed = new Set<string>()
+        const transientIds = new Set<string>()
+        // A shared fallback pause can suppress work without representing a failed
+        // request. Keep it on the retry schedule without spending the failure budget.
+        const skippedIds = new Set<string>()
         ;(async () => {
             if (import.meta.env?.DEV) console.log('[GenreResolve] processing', needsGenres.length, 'items,', seen.size, 'tt items found')
             for (let i = 0; i < needsGenres.length; i += BATCH) {
                 if (cancelled) return
                 const batch = needsGenres.slice(i, i + BATCH)
                 await Promise.all(batch.map(async id => {
-                    const meta = await fetchCinemetaDetail(id, typeByItemId.get(id))
-                    if (meta && typeof meta.genre === 'string' && meta.genre.trim()) {
-                        const genres = meta.genre.split(',').map(g => g.trim()).filter(Boolean)
-                        if (genres.length > 0) results.set(id, genres)
-                        else failed.add(id)
-                    } else {
-                        failed.add(id)
-                    }
+                    const { slim: meta, transient, skipped } = await fetchCinemetaSlimResult(id, typeByItemId.get(id))
+                    if (meta?.genres?.length) results.set(id, meta.genres)
+                    else if (skipped) skippedIds.add(id)
+                    else if (transient) transientIds.add(id)
+                    else failed.add(id)
                 }))
             }
             if (!cancelled) {
                 if (import.meta.env?.DEV) console.log('[GenreResolve] resolved', results.size, 'failed', failed.size, 'of', needsGenres.length)
                 const merged = new Map(genreMap)
-                for (const [id, g] of results) merged.set(id, g)
-                for (const id of failed) if (!merged.has(id)) merged.set(id, [])
+                let changed = false
+                for (const [id, g] of results) { merged.set(id, g); changed = true; failures.delete(id) }
+                for (const id of failed) { failures.delete(id); if (!merged.has(id)) { merged.set(id, []); changed = true } }
                 for (const id of merged.keys()) {
-                    if (!seen.has(id)) merged.delete(id)
+                    if (!seen.has(id)) { merged.delete(id); changed = true }
                 }
-                saveGenreCache(merged)
-                setGenreMap(merged)
+                const finishedAt = Date.now()
+                for (const id of transientIds) {
+                    const count = (failures.get(id)?.count ?? 0) + 1
+                    const delay = count >= GENRE_GIVE_UP_AFTER
+                        ? GENRE_EXHAUSTED_PROBE_MS
+                        : Math.min(GENRE_RETRY_BASE_MS * 2 ** (count - 1), GENRE_RETRY_MAX_MS)
+                    failures.set(id, { count, nextAt: finishedAt + delay })
+                }
+                for (const id of skippedIds) {
+                    const count = failures.get(id)?.count ?? 0
+                    failures.set(id, { count, nextAt: finishedAt + GENRE_SKIPPED_RETRY_MS })
+                }
+                // Publishing an unchanged map re-runs this effect, which would spin while transient ids sit in backoff.
+                if (changed) {
+                    saveGenreCache(merged)
+                    setGenreMap(merged)
+                }
+                armRetry()
             }
         })()
-        return () => { cancelled = true }
-    }, [events, genreMap])
+        return () => {
+            cancelled = true
+            if (retryTimer) clearTimeout(retryTimer)
+            if (onVisible) document.removeEventListener('visibilitychange', onVisible)
+        }
+    }, [events, genreMap, genresEnabled, genreRetryTick])
 
-    const combinedHistoryCacheRef = useRef<{ deps: unknown[]; value: HistoryEntry[] } | null>(null)
+    const combinedHistoryCacheRef = useRef<{ deps: unknown[]; genreMap: Map<string, string[]>; value: HistoryEntry[] } | null>(null)
+    const mediaHistory = media.history.length > 0 ? media.history : NO_MEDIA_HISTORY
     const combinedHistory = useMemo(() => {
         // Same interrupted-render cache as the base derivation: the merge below walks
         // every history + media row and restarts pay full price without it.
-        const deps = [history, media.history, deletedEventKeys, ctxOf]
-        const cached = combinedHistoryCacheRef.current
-        if (cached && depsEqual(cached.deps, deps)) return cached.value
+        const deps = [history, mediaHistory, deletedEventKeys, ctxOf]
+        const candidates = [combinedHistoryCacheRef.current, combinedHistoryCache].filter(entry => entry && depsEqual(entry.deps, deps))
+        const cached = candidates.find(entry => entry?.genreMap === genreMap) ?? candidates[0]
+        if (cached) {
+            combinedHistoryCacheRef.current = cached.genreMap === genreMap ? cached : { deps, genreMap, value: withGenres(cached.value, genreMap) }
+            if (enabled) combinedHistoryCache = combinedHistoryCacheRef.current
+            return combinedHistoryCacheRef.current.value
+        }
         const byId = new Map(history.map(entry => [entry.id, entry]))
         const notDeleted = (item: ActivityItem) => {
             const deletedAt = deletedEventKeys[`${ctxOf(item.accountId, item.sourceConnectionId)}:${getEpisodeIdentity(item.itemId, item.uniqueItemId, item.season, item.episode, item.type)}`]
             return deletedAt === undefined || item.timestamp.getTime() > deletedAt
         }
-        const merged = mergeMediaHistory(history.map(historyEntryToActivityItem), media.history.filter(notDeleted))
+        const merged = resolveUnrecordedEpisodes(collapseImportedCopies(mergeMediaHistory(history.map(historyEntryToActivityItem), mediaHistory.filter(notDeleted))))
         const entries: HistoryEntry[] = merged.map(item => {
             const existing = byId.get(item.id)
-            return existing ? { ...existing, mediaSources: item.mediaSources, mediaTargets: item.mediaTargets } : {
-                ...item, video_id: item.uniqueItemId, isFromEventLog: false,
-            }
+            return existing
+                ? { ...existing, poster: item.poster || existing.poster, mediaSources: item.mediaSources, mediaTargets: item.mediaTargets }
+                : {
+                    ...item, video_id: item.uniqueItemId, isFromEventLog: false,
+                }
         })
         entries.sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
-        combinedHistoryCacheRef.current = { deps, value: entries }
-        return entries
-    }, [history, media.history, deletedEventKeys, ctxOf])
+        combinedHistoryCacheRef.current = { deps, genreMap, value: withGenres(entries, genreMap) }
+        if (enabled) combinedHistoryCache = combinedHistoryCacheRef.current
+        return combinedHistoryCacheRef.current.value
+    }, [enabled, history, mediaHistory, deletedEventKeys, ctxOf, genreMap])
     const combinedInProgress = useMemo(() => {
         const notDeleted = (item: ActivityItem) => {
             const deletedAt = deletedEventKeys[`${ctxOf(item.accountId, item.sourceConnectionId)}:${getEpisodeIdentity(item.itemId, item.uniqueItemId, item.season, item.episode, item.type)}`]
             return deletedAt === undefined || item.timestamp.getTime() > deletedAt
         }
-        return mergeMediaItems(inProgress, media.inProgress.filter(notDeleted))
+        return orderContinueWatching(mergeMediaItems(inProgress, media.inProgress.filter(notDeleted)))
     }, [inProgress, media.inProgress, deletedEventKeys, ctxOf])
-    return { history: combinedHistory, inProgress: combinedInProgress, hasEventLog, loading: loading || media.initialLoading, refreshMedia: media.refresh, mediaIssues: media.readIssues }
+    return { history: combinedHistory, inProgress: combinedInProgress, hasEventLog, loading: loading || media.initialLoading, mediaSettling: media.mediaSettling, refreshMedia: media.refresh, mediaIssues: media.readIssues }
 }

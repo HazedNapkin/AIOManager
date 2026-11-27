@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState, createContext, useContext } from 'react'
+import { useEffect, useMemo, useRef, useState, createContext, useContext } from 'react'
 import { cn } from '@/lib/utils'
+
+// Rows beyond this band start visible so a fast scroll never reaches a dim row.
+const REVEAL_MARGIN_PX = 800
 
 interface StaggerContainerProps {
   children: React.ReactNode
@@ -22,10 +25,10 @@ function StaggerContainer({
 }: StaggerContainerProps) {
   const counterRef = useRef(0)
   counterRef.current = 0
-  const nextIndex = () => counterRef.current++
+  const value = useMemo(() => ({ delay: staggerDelay, nextIndex: () => counterRef.current++ }), [staggerDelay])
 
   return (
-    <StaggerContext.Provider value={{ delay: staggerDelay, nextIndex }}>
+    <StaggerContext.Provider value={value}>
       <div className={cn(className)}>
         {children}
       </div>
@@ -51,7 +54,8 @@ function StaggerItem({
     indexRef.current = nextIndex()
   }
   const index = indexRef.current
-  const animDelay = index * delay
+  const cascadeRef = useRef<boolean | undefined>(appBootSettled ? undefined : true)
+  const animDelay = cascadeRef.current === false ? 0 : index * delay
 
   useEffect(() => {
     const el = ref.current
@@ -59,15 +63,11 @@ function StaggerItem({
 
     if (!appBootSettled) return
 
-    if (typeof IntersectionObserver === 'undefined') {
-      setVisible(true)
-      return
-    }
-
     const rect = el.getBoundingClientRect()
-    const inViewport = rect.top < window.innerHeight + 100 && rect.bottom > -100
+    const inViewport = rect.top < window.innerHeight + REVEAL_MARGIN_PX && rect.bottom > -REVEAL_MARGIN_PX
 
     if (inViewport) {
+      cascadeRef.current = true
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
           setVisible(true)
@@ -76,17 +76,8 @@ function StaggerItem({
       return
     }
 
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting) {
-          setVisible(true)
-          observer.unobserve(el)
-        }
-      },
-      { rootMargin: '100px', threshold: 0 }
-    )
-    observer.observe(el)
-    return () => observer.disconnect()
+    cascadeRef.current = false
+    setVisible(true)
   }, [])
 
   useEffect(() => {

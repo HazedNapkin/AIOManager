@@ -4,6 +4,7 @@ import { verifyAuth } from '../auth.js'
 import { createStremioDriver } from '../providers/stremio-driver.js'
 import { maskContext } from '../utils/log-helpers.js'
 import { resolveStremioAuthKey } from '../lib/stremio-credentials.js'
+import { assertAccountActive, assertWritablePrimary, gateCode } from '../admin/account-state.js'
 
 // Phase 1b proof commands. Registry ids from src/components/accounts/bulk-actions/registry.ts
 // are the command names; only the subset the server can execute on its own is wired here.
@@ -98,6 +99,24 @@ async function runJob(fastify, jobId) {
 
         try { accountIds = JSON.parse(job.account_ids) || [] } catch { accountIds = [] }
 
+        // Account state gate: the owner may have been blocked between enqueue and run.
+        // A dedicated refusal records a non-write failure; the driver is never created.
+        try {
+            await assertAccountActive(job.sync_user)
+        } catch (stateErr) {
+            const code = gateCode(stateErr)
+            if (code) {
+                fastify.log.warn({ category: 'Commands' }, `Job ${jobId} (${job.command}) refused for user ${maskContext(job.sync_user || '')}: ${code}.`)
+                await db.run(
+                    `UPDATE commands SET status = 'failed', error = $1, updated_at = $2 WHERE id = $3`,
+                    [code, Date.now(), jobId]
+                ).catch((updateErr) => fastify.log.error({ category: 'Commands' }, `Job ${jobId} status update failed: ${updateErr?.message}`))
+                await pruneJobHistory(fastify, job.sync_user)
+                return
+            }
+            throw stateErr
+        }
+
         const now = Date.now()
         await db.run(`UPDATE commands SET status = 'running', updated_at = $1 WHERE id = $2`, [now, jobId])
         fastify.log.info({ category: 'Commands' }, `Job ${jobId} (${job.command}) running for ${accountIds.length} account(s).`)
@@ -108,6 +127,7 @@ async function runJob(fastify, jobId) {
             `UPDATE commands SET status = 'failed', error = $1, updated_at = $2 WHERE id = $3`,
             [err?.message || 'Job failed to start', Date.now(), jobId]
         ).catch((updateErr) => fastify.log.error({ category: 'Commands' }, `Job ${jobId} status update failed: ${updateErr?.message}`))
+        if (job) await pruneJobHistory(fastify, job.sync_user)
         return
     }
 
@@ -116,6 +136,14 @@ async function runJob(fastify, jobId) {
         if (!handler) throw new Error(`Unknown command: ${job.command}`)
 
         const results = await runWithConcurrency(accountIds, ACCOUNT_CONCURRENCY, async (accountId) => {
+            try {
+                // Per-account re-assert: the owner may be blocked while lanes run.
+                await assertAccountActive(job.sync_user)
+            } catch (stateErr) {
+                const code = gateCode(stateErr)
+                if (code) return { accountId, ok: false, error: code }
+                throw stateErr
+            }
             try {
                 return await handler(fastify, job.sync_user, accountId)
             } catch (err) {
@@ -132,7 +160,7 @@ async function runJob(fastify, jobId) {
         const failed = results.filter(r => !r.ok).length
         fastify.log.info({ category: 'Commands' }, `Job ${jobId} completed: ${results.length - failed} ok, ${failed} failed.`)
 
-        await pruneJobHistory(fastify)
+        await pruneJobHistory(fastify, job.sync_user)
     } catch (err) {
         const failedAt = Date.now()
         fastify.log.error({ category: 'Commands' }, `Job ${jobId} failed: ${err?.message}`)
@@ -140,16 +168,20 @@ async function runJob(fastify, jobId) {
             `UPDATE commands SET status = 'failed', error = $1, updated_at = $2 WHERE id = $3`,
             [err?.message || 'Job failed', failedAt, jobId]
         ).catch((updateErr) => fastify.log.error({ category: 'Commands' }, `Job ${jobId} status update failed: ${updateErr?.message}`))
+        await pruneJobHistory(fastify, job.sync_user)
     }
 }
 
-async function pruneJobHistory(fastify) {
+// Only the owner's own finished jobs are pruned; queued and running jobs are never touched.
+async function pruneJobHistory(fastify, syncUser) {
     try {
+        const finished = `sync_user = $1 AND status IN ('completed', 'failed')`
         const cutoff = await db.get(
-            `SELECT updated_at AS ts FROM commands ORDER BY updated_at DESC LIMIT 1 OFFSET ${JOB_HISTORY_LIMIT}`
+            `SELECT updated_at AS ts FROM commands WHERE ${finished} ORDER BY updated_at DESC LIMIT 1 OFFSET ${JOB_HISTORY_LIMIT}`,
+            [syncUser]
         )
         if (cutoff?.ts) {
-            await db.run(`DELETE FROM commands WHERE updated_at <= $1`, [cutoff.ts])
+            await db.run(`DELETE FROM commands WHERE ${finished} AND updated_at <= $2`, [syncUser, cutoff.ts])
         }
     } catch (err) {
         fastify.log.warn({ category: 'Commands' }, `Job history prune failed: ${err?.message}`)
@@ -210,6 +242,7 @@ export function registerCommandsRoutes(fastify) {
     }, async (request, reply) => {
         const authUser = await verifyAuth(request)
         if (!authUser) { reply.status(401); return { error: 'Unauthorized' } }
+        assertWritablePrimary()
 
         const { id: command, accountIds } = request.body || {}
         if (!Object.prototype.hasOwnProperty.call(COMMAND_HANDLERS, command)) {

@@ -1,20 +1,20 @@
 import { useNavigate } from 'react-router-dom'
-import { motion } from 'framer-motion'
+import { motion, useReducedMotion } from 'framer-motion'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton, StatCardSkeleton } from '@/components/ui/skeleton'
 import { EmptyState } from '@/components/common/EmptyState'
 import { ContentRail, ContentRailCard } from '@/components/ui/content-rail'
 import { MetricsEmptyState } from '@/components/common/PageEmptyStates'
-import { SquircleOverlay } from '@/components/ui/squircle-overlay'
 import { CHART_PALETTE } from '@/lib/chart-colors'
 import { useLibraryCache } from '@/store/libraryCache'
 import { useWatchHistory } from '@/hooks/useWatchHistory'
-import { useMetricsWorker } from '@/hooks/useMetricsWorker'
+import { useMetricsWorker, createMetricsSourceIdentity, metricsViewState, metricsHistoryRows, metricsCanonicalConnections } from '@/hooks/useMetricsWorker'
+import { useMetricsFirstReveal } from '@/hooks/useMetricsFirstReveal'
 import { useAccountStore } from '@/store/accountStore'
+import { AccountAvatar } from '@/components/accounts/AccountAvatar'
 import { useWatchEventStore } from '@/store/watchEventStore'
 import type { Account } from '@/types/account'
-import { historyEntryToActivityItem } from '@/lib/activity-utils'
 import { crossLinkWatcherIndex, type WatcherItemIdentity } from '@/lib/watcher-identity'
 import {
     Activity,
@@ -35,7 +35,7 @@ import {
     LayoutGrid,
 } from 'lucide-react'
 
-import { useEffect, useState, useMemo, useCallback } from 'react'
+import { Suspense, useEffect, useState, useMemo, useCallback } from 'react'
 import { Button } from '@/components/ui/button'
 import { cn, maskNameLevel, maskEmailLevel, formatHoursAsDays } from '@/lib/utils'
 import { AccountSwitcher } from '@/components/common/AccountSwitcher'
@@ -43,14 +43,20 @@ import { useUIStore } from '@/store/uiStore'
 import { Poster } from '@/components/common/Poster'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { NumberTicker } from '@/components/ui/number-ticker'
+import { StatNumber } from '@/components/ui/number-ticker'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import { ToolbarShell } from '@/components/ui/toolbar-shell'
 import { StatusChip } from '@/components/ui/status-chip'
 import { Tooltip } from '@/components/ui/tooltip'
 import { OperationProgress } from '@/components/ui/operation-progress'
-import { ActivityDetailModal, type DetailItem } from '@/components/activity/ActivityDetailModal'
+import type { DetailItem } from '@/components/activity/ActivityDetailModal'
+import { lazyChunk } from '@/lib/lazy-chunk'
 import { ActivityHeatmap, ActivitySparkline, WatchFunnel, ContentDonut, FranchiseBars, VelocityChart, WeekComparison, ContributionGraph, SessionDepth, WeeklyRhythm, ComebackRate, DropOffPoint } from '@/components/metrics'
+import { pressable, PRESSABLE_FOCUS } from '@/components/metrics/pressable'
+import { rankedProfileCount } from '@/components/metrics/profile-counts'
+import { useDropStaleDetailParam } from '@/hooks/useDropStaleDetailParam'
+
+const ActivityDetailModal = lazyChunk(() => import('@/components/activity/ActivityDetailModal').then(m => ({ default: m.ActivityDetailModal })))
 
 const PERSONA_DESCRIPTIONS: Record<string, string> = {
     'The Completer': 'Finishes over 80% of what they start',
@@ -88,6 +94,9 @@ const METRIC_PERIODS = [
 
 type MetricPeriodId = typeof METRIC_PERIODS[number]['id']
 
+// Metrics never renders genres (the worker items omit them), so skip the Cinemeta genre crawl.
+const METRICS_HISTORY_OPTIONS = { genres: false, sessions: false } as const
+
 function formatMetricHour(hour: number) {
     const normalizedHour = Number.isFinite(hour) ? ((Math.round(hour) % 24) + 24) % 24 : 0
     return new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).format(new Date(2024, 0, 1, normalizedHour))
@@ -124,18 +133,29 @@ function WatcherBadges({ accounts: watchAccs, maskName }: { accounts: Account[];
 export function MetricsPage() {
     useDocumentTitle('Metrics')
     const navigate = useNavigate()
+    const prefersReducedMotion = useReducedMotion()
     const accounts = useAccountStore(s => s.accounts)
+    const accountsById = useMemo(() => new Map(accounts.map(account => [account.id, account])), [accounts])
+    const uniqueAccountsById = useMemo(() => {
+        const unique = new Map<string, (typeof accounts)[number] | null>()
+        for (const account of accounts) unique.set(account.id, unique.has(account.id) ? null : account)
+        return unique
+    }, [accounts])
+    const canonicalConnections = useMemo(() => metricsCanonicalConnections(accounts), [accounts])
     const cacheLoading = useLibraryCache(s => s.loading)
     const ensureLoaded = useLibraryCache(s => s.ensureLoaded)
     const loadingProgress = useLibraryCache(s => s.loadingProgress)
-    const { history: watchHistory } = useWatchHistory()
+    const { history: watchHistory, mediaSettling } = useWatchHistory(undefined, true, METRICS_HISTORY_OPTIONS)
     // Exclude backfilled episodes (synthetic timestamps) from time-based metrics; Replay keeps them in totals.
-    const history = useMemo(() => watchHistory.map(historyEntryToActivityItem).filter(item => !item.backfill), [watchHistory])
+    const history = useMemo(() => metricsHistoryRows(watchHistory), [watchHistory])
     const rollups = useWatchEventStore(s => s.rollups)
 
     const [selectedAccountId, setSelectedAccountId] = useState<string>('all')
     const [selectedPeriod, setSelectedPeriod] = useState<MetricPeriodId>('all')
     const [detailItem, setDetailItem] = useState<DetailItem | null>(null)
+    const [detailModalSeen, setDetailModalSeen] = useState(false)
+    useEffect(() => { if (detailItem) setDetailModalSeen(true) }, [detailItem])
+    useDropStaleDetailParam(detailItem !== null)
 
     const openDetail = useCallback((type?: string, itemId?: string, name?: string, poster?: string) => {
         if (!itemId) return
@@ -153,22 +173,27 @@ export function MetricsPage() {
             : history.filter(item => item.accountId === selectedAccountId)
     , [history, selectedAccountId])
 
+    // Cutoff is fixed per period or data change, like the filter it replaces.
+    const periodStart = useMemo(() => {
+        const days = METRIC_PERIODS.find(option => option.id === selectedPeriod)?.days
+        return days ? Date.now() - days * 864e5 : null
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [selectedPeriod, accountFilteredHistory])
+
     const filteredHistory = useMemo(() => {
-        const period = METRIC_PERIODS.find(option => option.id === selectedPeriod)
-        if (!period?.days) return accountFilteredHistory
-        const cutoff = Date.now() - period.days * 864e5
+        if (periodStart == null) return accountFilteredHistory
         return accountFilteredHistory.filter(item => {
             const time = item.timestamp instanceof Date ? item.timestamp.getTime() : new Date(item.timestamp).getTime()
-            return Number.isFinite(time) && time >= cutoff
+            return Number.isFinite(time) && time >= periodStart
         })
-    }, [accountFilteredHistory, selectedPeriod])
+    }, [accountFilteredHistory, periodStart])
 
     const watchersByItemId = useMemo(() => {
         const map = new Map<string, Account[]>()
         const identityByKey = new Map<string, WatcherItemIdentity>()
         for (const item of filteredHistory) {
             if (!item.itemId) continue
-            const acc = accounts.find(a => a.id === item.accountId)
+            const acc = accountsById.get(item.accountId)
             if (!acc) continue
             const list = map.get(item.itemId)
             if (list) {
@@ -182,7 +207,7 @@ export function MetricsPage() {
         // platform-scoped); share watchers so shared titles stop showing "1 person".
         crossLinkWatcherIndex(map, identityByKey)
         return map
-    }, [filteredHistory, accounts])
+    }, [filteredHistory, accountsById])
 
     // Rollups are month-granular all-time aggregates, so they only apply to the unbounded period.
     const scopedRollups = useMemo(() => {
@@ -200,7 +225,37 @@ export function MetricsPage() {
         return { byMonth, daysByAccount: days ? { [selectedAccountId]: days } : {} }
     }, [rollups, selectedAccountId, selectedPeriod])
 
-    const { results: stats, isComputing: workerLoading } = useMetricsWorker(filteredHistory, scopedRollups)
+    // Selection-independent identity of the source data: full history (before any
+    // viewer/period selection), canonical attribution and all rollup days.
+    const metricsSourceIdentity = useMemo(
+        () => createMetricsSourceIdentity(history, rollups, canonicalConnections),
+        [history, rollups, canonicalConnections]
+    )
+
+    const workerOptions = useMemo(() => ({ filterKey: `${selectedAccountId}|${selectedPeriod}`, periodStart, runtimeSource: history, sourceIdentity: metricsSourceIdentity }), [selectedAccountId, selectedPeriod, periodStart, history, metricsSourceIdentity])
+    const { results: latest, isComputing: workerLoading, isCurrent, scope } = useMetricsWorker(accountFilteredHistory, scopedRollups, canonicalConnections, workerOptions)
+
+    // A result is shown once it was computed for the current session/workspace on
+    // settled data. Under sustained churn a result whose key is no longer current
+    // still commits (marked refreshing below) so the page always shows visible
+    // progress; final numbers are those whose key is current (isCurrent).
+    const { committed, dataSettled, provisional } = useMetricsFirstReveal({ history, cacheLoading, mediaSettling, latest, isCurrent, scope })
+    const [entrance, setEntrance] = useState<{ totalItems: number; binge: number; hours: number; profiles: number; loyalty: number } | null>(null)
+    const [entranceSkipped, setEntranceSkipped] = useState(false)
+    const stats = committed && committed.scope === scope ? committed.value : null
+    if (stats && !stats._error && entrance === null && !entranceSkipped) {
+        // A capped provisional reveal shows plainly and never becomes the ticker target.
+        if (provisional) setEntranceSkipped(true)
+        else setEntrance({
+            totalItems: stats.totalItems,
+            binge: stats.bingeMasters?.[0]?.bingeDuration || 0,
+            hours: stats.totalHours,
+            profiles: stats.leaderboard?.length || 0,
+            loyalty: Math.round(stats.seriesLoyalty),
+        })
+    }
+    // Numbers tick only while they still equal their first-revealed values; any later change swaps instantly.
+    const ticked = (value: number, first: number | undefined) => entrance !== null && first !== undefined && value === first
 
     useEffect(() => {
         if (accounts.length > 0) {
@@ -208,8 +263,8 @@ export function MetricsPage() {
         }
     }, [accounts, ensureLoaded])
 
-    const hasMetricsError = Boolean(stats?._error)
-    const isLoading = !stats || (workerLoading && !hasMetricsError)
+    const viewState = metricsViewState(stats, workerLoading)
+    const isRefreshing = viewState === 'ready' && (workerLoading || !isCurrent || !dataSettled || provisional)
     const selectedPeriodLabel = METRIC_PERIODS.find(option => option.id === selectedPeriod)?.label || 'All Time'
 
     const isPrivacyModeEnabled = useUIStore(s => s.isPrivacyModeEnabled)
@@ -219,8 +274,8 @@ export function MetricsPage() {
 
     return (
         <div className="space-y-4">
-            <Tabs defaultValue="overview" className="w-full">
-                <div className="mb-4 space-y-3">
+            <Tabs defaultValue="overview" className="w-full" aria-busy={isRefreshing}>
+                <div className="relative mb-4 space-y-3">
                     <ToolbarShell contentClassName="gap-2 sm:gap-3">
                         <TabsList className="w-full justify-start overflow-x-auto bg-muted/35 shadow-none sm:w-auto">
                             <TabsTrigger value="overview">Overview</TabsTrigger>
@@ -274,7 +329,7 @@ export function MetricsPage() {
                             >
                                 <motion.div
                                     initial="initial"
-                                    animate="animate"
+                                    animate={prefersReducedMotion ? 'initial' : 'animate'}
                                     className="flex items-center justify-center relative z-10"
                                 >
                                     <motion.svg
@@ -303,7 +358,16 @@ export function MetricsPage() {
                         </div>
                     </ToolbarShell>
 
-                    {(cacheLoading || isLoading) && (
+                    <div
+                        aria-hidden
+                        data-testid="metrics-refreshing"
+                        className={cn(
+                            "pointer-events-none absolute inset-x-0 -bottom-2 h-0.5 overflow-hidden rounded-full bg-primary/50 transition-opacity duration-300",
+                            isRefreshing ? "animate-pulse opacity-100" : "opacity-0"
+                        )}
+                    />
+
+                    {(cacheLoading || viewState === 'skeleton') && (
                         <OperationProgress
                             status="running"
                             current={cacheLoading ? loadingProgress.current : 100}
@@ -319,7 +383,7 @@ export function MetricsPage() {
                     )}
                 </div>
 
-                {hasMetricsError && !workerLoading ? (
+                {viewState === 'error' ? (
                     <TabsContent value="overview" className="space-y-6">
                         <div className="flex flex-col items-center justify-center py-24 gap-4 text-center">
                             <Activity className="h-8 w-8 text-muted-foreground opacity-50" />
@@ -329,7 +393,7 @@ export function MetricsPage() {
                             </div>
                         </div>
                     </TabsContent>
-                ) : isLoading ? (
+                ) : viewState === 'skeleton' || !stats ? (
                     <TabsContent value="overview" className="space-y-6">
                         <div className="space-y-4 animate-in fade-in duration-500">
                             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -355,10 +419,10 @@ export function MetricsPage() {
                     {/* KEY METRICS GRID */}
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                         {[
-                            { icon: Activity, label: 'Total Plays', value: stats.totalItems, color: 'text-primary', bg: 'bg-primary/12', border: 'border-primary/15', tooltip: 'Total items watched in period' },
-                            { icon: Zap, label: 'Max Binge Session', value: stats.bingeMasters?.[0]?.bingeDuration || 0, color: 'text-warning', bg: 'bg-warning/10', border: 'border-warning/15', tooltip: 'Most titles in one session' },
-                            { icon: Clock, label: 'Hours Watched', value: stats.totalHours, palette: 'cyan', tooltip: `Total hours of content watched (${formatHoursAsDays(stats.totalHours)})` },
-                            { icon: Users, label: 'Active Profiles', value: stats.leaderboard?.length || 0, color: 'text-success', bg: 'bg-success/10', border: 'border-success/15', tooltip: 'Accounts with watch activity' },
+                            { icon: Activity, label: 'Total Plays', value: stats.totalItems, enter: entrance?.totalItems, color: 'text-primary', bg: 'bg-primary/12', border: 'border-primary/15', tooltip: 'Total items watched in period' },
+                            { icon: Zap, label: 'Max Binge Session', value: stats.bingeMasters?.[0]?.bingeDuration || 0, enter: entrance?.binge, color: 'text-warning', bg: 'bg-warning/10', border: 'border-warning/15', tooltip: 'Most titles in one session' },
+                            { icon: Clock, label: 'Hours Watched', value: stats.totalHours, enter: entrance?.hours, palette: 'cyan', tooltip: `Total hours of content watched (${formatHoursAsDays(stats.totalHours)})` },
+                            { icon: Users, label: 'Active Profiles', value: stats.leaderboard?.length || 0, enter: entrance?.profiles, color: 'text-success', bg: 'bg-success/10', border: 'border-success/15', tooltip: 'Accounts with watch activity' },
                         ].map((card) => {
                             const { icon: Icon, label, value } = card
                             const palette = card.palette ? CHART_PALETTE[card.palette] : null
@@ -370,7 +434,7 @@ export function MetricsPage() {
                                         <div className="flex items-start justify-between gap-2">
                                             <div className="min-w-0 flex-1">
                                                 <div className="text-3xl font-bold tabular-nums tracking-tight" style={{ color: label === 'Hours Watched' ? 'hsl(var(--foreground))' : palette.text }}>
-                                                    <NumberTicker value={value} />
+                                                    <StatNumber value={value} animate={ticked(value, card.enter)} />
                                                 </div>
                                                 <Tooltip content={card.tooltip} side="top">
                                                     <div className="text-xs font-medium text-muted-foreground mt-1 leading-tight cursor-help">{label}</div>
@@ -388,7 +452,7 @@ export function MetricsPage() {
                                         <div className="flex items-start justify-between gap-2">
                                             <div className="min-w-0 flex-1">
                                                 <div className={`text-3xl font-bold tabular-nums tracking-tight ${color}`}>
-                                                    <NumberTicker value={value} />
+                                                    <StatNumber value={value} animate={ticked(value, card.enter)} />
                                                 </div>
                                                 <Tooltip content={card.tooltip} side="top">
                                                     <div className="text-xs font-medium text-muted-foreground mt-1 leading-tight cursor-help">{label}</div>
@@ -414,7 +478,7 @@ export function MetricsPage() {
                             </CardTitle>
                         </CardHeader>
                         <CardContent>
-                            <ContributionGraph dailyActivity={stats.dailyActivity} loading={workerLoading} />
+                            <ContributionGraph dailyActivity={stats.dailyActivity} />
                         </CardContent>
                     </Card>
 
@@ -429,7 +493,7 @@ export function MetricsPage() {
                                     title={item.name}
                                     itemId={item.itemId || item.id}
                                     itemType={item.type}
-                                    onClick={() => openDetail(item.type, item.itemId || item.id)}
+                                    onClick={() => openDetail(item.type, item.itemId || item.id, item.name, item.poster)}
                                 />
                             ))
                         ) : (
@@ -454,7 +518,7 @@ export function MetricsPage() {
                             </CardHeader>
                             <CardContent className="flex flex-col md:flex-row items-center gap-8">
                                 <div className="text-center md:text-left flex-1">
-                                    <div className="text-4xl font-bold"><NumberTicker value={stats.bingeMasters?.[0]?.bingeDuration || 0} /></div>
+                                    <div className="text-4xl font-bold"><StatNumber value={stats.bingeMasters?.[0]?.bingeDuration || 0} animate={ticked(stats.bingeMasters?.[0]?.bingeDuration || 0, entrance?.binge)} /></div>
                                     <div className="text-xs font-medium text-muted-foreground uppercase">Titles in one session</div>
                                     <p className="text-sm mt-3 text-muted-foreground">
                                         <span className="font-bold text-primary">{maskAccountName(stats.bingeMasters?.[0]?.name || '')}</span> is currently holding the crown for the most intense watch session.
@@ -466,10 +530,8 @@ export function MetricsPage() {
                                         return (
                                             <div
                                                 key={item.id}
-                                                onClick={() => {
-                                                    openDetail(item.type, item.itemId || item.id)
-                                                }}
-                                                className="content-auto-poster relative w-16 h-24 rounded-xl border-2 border-background overflow-hidden shadow-lg transition-transform hover:-translate-y-2 cursor-pointer"
+                                                {...pressable(() => openDetail(item.type, item.itemId || item.id, item.name, item.poster), item.name)}
+                                                className={cn("content-auto-poster relative w-16 h-24 rounded-xl border-2 border-background overflow-hidden shadow-lg transition-transform hover:-translate-y-2 cursor-pointer", PRESSABLE_FOCUS)}
                                                 style={{ zIndex: 5 - i }}
                                             >
                                                 <Poster
@@ -501,7 +563,7 @@ export function MetricsPage() {
                                 <p className="text-xs text-muted-foreground">Low-key leaderboards for unusual watch habits.</p>
                             </div>
                             <StatusChip variant="muted" icon={<Trophy />}>
-                                {(stats.awards?.midnightSnackers?.length || 0) + (stats.awards?.weekendWarriors?.length || 0) + (stats.awards?.completionChampions?.length || 0)} ranked
+                                {rankedProfileCount(stats.awards)} ranked
                             </StatusChip>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -659,7 +721,7 @@ export function MetricsPage() {
                                             Series loyalty
                                         </div>
                                         <div className="mt-3 text-2xl font-bold tracking-tight">
-                                            <NumberTicker value={Math.round(stats.seriesLoyalty)} />%
+                                            <StatNumber value={Math.round(stats.seriesLoyalty)} animate={ticked(Math.round(stats.seriesLoyalty), entrance?.loyalty)} />%
                                         </div>
                                         <p className="mt-1 text-xs text-muted-foreground">Top shows' share of series plays.</p>
                                     </div>
@@ -681,8 +743,8 @@ export function MetricsPage() {
                                     return (
                                     <motion.div
                                         data-theme-part="panel"
-                                        onClick={() => openDetail(fw.item.type, fw.item.itemId)}
-                                        className="group relative flex cursor-pointer items-stretch gap-0 overflow-hidden rounded-2xl border border-border/35 bg-muted/15"
+                                        {...pressable(() => openDetail(fw.item.type, fw.item.itemId, fw.item.name, fw.item.poster))}
+                                        className={cn("group relative flex cursor-pointer items-stretch gap-0 overflow-hidden rounded-2xl border border-border/35 bg-muted/15", PRESSABLE_FOCUS)}
                                         initial={{ opacity: 0, y: 8 }}
                                         animate={{ opacity: 1, y: 0 }}
                                         transition={{ type: 'spring', stiffness: 120, damping: 20 }}
@@ -735,14 +797,12 @@ export function MetricsPage() {
                         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                             {stats.userPersonas?.map((u) => {
                                 const traits = stats.userTraits?.find((t) => t.id === u.id)
+                                const profileAccount = uniqueAccountsById.get(u.id) ?? undefined
                                 return (
                                     <Card key={u.id} className="rounded-2xl bg-card/50 border border-border/40 shadow-sm">
                                         <CardContent className="p-4 space-y-3">
                                             <div className="flex items-center gap-3">
-                                                <div className="relative w-10 h-10 shrink-0 flex items-center justify-center">
-                                                    <SquircleOverlay />
-                                                    <span className="relative z-10 text-sm font-bold text-muted-foreground">{maskAccountName(u.name)[0]}</span>
-                                                </div>
+                                                <AccountAvatar account={profileAccount ?? { name: u.name }} size="lg" className="shrink-0" />
                                                 <div className="min-w-0">
                                                     <div className="font-bold text-sm truncate">{maskAccountName(u.name)}</div>
                                                     <div className="flex flex-wrap gap-1 mt-1.5">
@@ -762,7 +822,7 @@ export function MetricsPage() {
                                                                 </Tooltip>
                                                             )
                                                         })}
-                                                        {u.badges.length === 0 && <span className="text-xs font-semibold text-muted-foreground">Finding persona...</span>}
+                                                        {u.badges.length === 0 && <span className="text-xs font-semibold text-muted-foreground">No standout habit yet</span>}
                                                     </div>
                                                 </div>
                                             </div>
@@ -834,7 +894,7 @@ export function MetricsPage() {
                                                     )}>#{user.rank}</div>
                                                     <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-border/40 bg-muted/35 text-sm font-bold text-muted-foreground shadow-inner overflow-hidden">
                                                         {(() => {
-                                                            const acc = accounts.find(a => a.id === user.id)
+                                                            const acc = accountsById.get(user.id)
                                                             if (acc?.avatar) return <img src={acc.avatar} alt="" className="h-full w-full object-cover" loading="lazy" />
                                                             if (acc?.emoji) return <span className="text-lg">{acc.emoji}</span>
                                                             return user.avatarChar
@@ -842,8 +902,8 @@ export function MetricsPage() {
                                                     </div>
                                                     <div className="min-w-0 flex-1">
                                                         <div className="flex items-center gap-2">
-                                                            <div className="font-semibold text-base tracking-tight truncate">{maskAccountName(user.name)}</div>
-                                                            {user.rank === 1 && <StatusChip variant="primary">Lead</StatusChip>}
+                                                            <div className="font-semibold text-base tracking-tight line-clamp-2 [overflow-wrap:anywhere]">{maskAccountName(user.name)}</div>
+                                                            {user.rank === 1 && <StatusChip variant="primary" className="shrink-0">Lead</StatusChip>}
                                                         </div>
                                                         <div className="text-xs font-medium text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 mt-1">
                                                             <span className="flex items-center gap-1"><PlayCircle className="h-3 w-3 text-primary" /> {user.count}</span>
@@ -879,10 +939,8 @@ export function MetricsPage() {
                                                         return (
                                                             <div
                                                                 key={h.id}
-                                                                onClick={() => {
-                                                                    openDetail(h.type, h.itemId)
-                                                                }}
-                                                                className="content-auto-poster flex-none w-20 sm:w-24 aspect-[2/3] relative group/poster transition-transform hover:-translate-y-1 cursor-pointer"
+                                                                {...pressable(() => openDetail(h.type, h.itemId, h.name, h.poster), h.name)}
+                                                                className={cn("content-auto-poster flex-none w-20 sm:w-24 aspect-[2/3] relative group/poster transition-transform hover:-translate-y-1 cursor-pointer rounded-xl", PRESSABLE_FOCUS)}
                                                             >
                                                                 <Poster
                                                                     src={h.poster}
@@ -922,11 +980,11 @@ export function MetricsPage() {
                                     <Tooltip content="Your content mix across movies, series, and other formats" side="top">
                                         <span className="cursor-help">Format DNA</span>
                                     </Tooltip>
-                                    <StatusChip variant="muted"><NumberTicker value={stats.totalItems} /> titles</StatusChip>
+                                    <StatusChip variant="muted"><StatNumber value={stats.totalItems} animate={ticked(stats.totalItems, entrance?.totalItems)} /> titles</StatusChip>
                                 </CardTitle>
                             </CardHeader>
                             <CardContent>
-                                <ContentDonut typeCounts={stats.typeCounts} loading={workerLoading} />
+                                <ContentDonut typeCounts={stats.typeCounts} />
                             </CardContent>
                         </Card>
 
@@ -945,7 +1003,6 @@ export function MetricsPage() {
                                     thisWeekCount={stats.thisWeekCount}
                                     lastWeekCount={stats.lastWeekCount}
                                     weekOverWeek={stats.weekOverWeek}
-                                    loading={workerLoading}
                                 />
                             </CardContent>
                         </Card>
@@ -963,13 +1020,13 @@ export function MetricsPage() {
                         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-4">
                             {stats.sharedUniverse?.map((c, i: number) => {
                                 const sharedAccs = c.accounts.map(
-                                    (acc: { id: string }) => accounts.find(a => a.id === acc.id)
+                                    (acc: { id: string }) => accountsById.get(acc.id)
                                 ).filter((acc): acc is Account => acc !== undefined)
                                 return (
                                     <div
                                         key={i}
-                                        onClick={() => openDetail(c.item.type, c.item.itemId)}
-                                        className="content-auto-poster relative aspect-[2/3] group cursor-pointer overflow-hidden rounded-2xl border border-border/40 shadow-sm"
+                                        {...pressable(() => openDetail(c.item.type, c.item.itemId, c.item.name, c.item.poster), c.item.name)}
+                                        className={cn("content-auto-poster relative aspect-[2/3] group cursor-pointer overflow-hidden rounded-2xl border border-border/40 shadow-sm", PRESSABLE_FOCUS)}
                                     >
                                         <div className="absolute top-2 left-2 z-20 rounded-full bg-black/55 px-2 py-0.5 text-xs font-semibold uppercase text-white backdrop-blur-sm">
                                             Shared
@@ -1025,7 +1082,7 @@ export function MetricsPage() {
                                 {stats.topAllTime?.map((stat, i: number) => {
                                     const watchAccs = watchersByItemId.get(stat.item.itemId) ?? []
                                     return (
-                                    <div key={stat.item.id} onClick={() => openDetail(stat.item.type, stat.item.itemId)} className="content-auto-poster group relative aspect-[2/3] rounded-2xl overflow-hidden border border-border/40 bg-muted shadow-sm cursor-pointer transition-transform hover:-translate-y-1">
+                                    <div key={stat.item.id} {...pressable(() => openDetail(stat.item.type, stat.item.itemId, stat.item.name, stat.item.poster), stat.item.name)} className={cn("content-auto-poster group relative aspect-[2/3] rounded-2xl overflow-hidden border border-border/40 bg-muted shadow-sm cursor-pointer transition-transform hover:-translate-y-1", PRESSABLE_FOCUS)}>
                                         <Poster
                                             src={stat.item.poster}
                                             itemId={stat.item.itemId || stat.item.id}
@@ -1059,13 +1116,13 @@ export function MetricsPage() {
                         </div>
                         <div className="flex flex-wrap gap-4">
                             {stats.rareFinds?.map((item) => {
-                                const acc = accounts.find(a => a.id === item.accountId)
+                                const acc = accountsById.get(item.accountId)
                                 const watchAccs = acc ? [acc] : []
                                 return (
                                 <div
                                     key={item.itemId}
-                                    onClick={() => openDetail(item.type, item.itemId)}
-                                    className="content-auto-poster group relative w-28 aspect-[2/3] rounded-xl overflow-hidden border border-border/40 shadow-sm transition-transform hover:-translate-y-1 cursor-pointer"
+                                    {...pressable(() => openDetail(item.type, item.itemId, item.name, item.poster), item.name)}
+                                    className={cn("content-auto-poster group relative w-28 aspect-[2/3] rounded-xl overflow-hidden border border-border/40 shadow-sm transition-transform hover:-translate-y-1 cursor-pointer", PRESSABLE_FOCUS)}
                                 >
                                     <Poster
                                         src={item.poster}
@@ -1107,7 +1164,7 @@ export function MetricsPage() {
                                 </CardTitle>
                             </CardHeader>
                             <CardContent>
-                                <ActivityHeatmap itemsByHour={stats.itemsByHour} loading={workerLoading} />
+                                <ActivityHeatmap itemsByHour={stats.itemsByHour} />
                             </CardContent>
                         </Card>
 
@@ -1118,7 +1175,7 @@ export function MetricsPage() {
                                 </CardTitle>
                             </CardHeader>
                             <CardContent>
-                                <ActivitySparkline streakMap={stats.streakMap} loading={workerLoading} />
+                                <ActivitySparkline streakMap={stats.streakMap} />
                             </CardContent>
                         </Card>
                     </div>
@@ -1133,7 +1190,7 @@ export function MetricsPage() {
                             </CardTitle>
                         </CardHeader>
                         <CardContent>
-                            <WeeklyRhythm weeklyRhythm={stats.weeklyRhythm} loading={workerLoading} />
+                            <WeeklyRhythm weeklyRhythm={stats.weeklyRhythm} />
                         </CardContent>
                     </Card>
 
@@ -1144,7 +1201,7 @@ export function MetricsPage() {
                                 <CardTitle className="flex items-center gap-2 text-sm">Watch Funnel</CardTitle>
                             </CardHeader>
                             <CardContent>
-                                <WatchFunnel funnel={stats.funnel} loading={workerLoading} />
+                                <WatchFunnel funnel={stats.funnel} />
                             </CardContent>
                         </Card>
                         <Card className="rounded-2xl border-border/40 bg-card/50 shadow-sm">
@@ -1156,7 +1213,7 @@ export function MetricsPage() {
                                 </CardTitle>
                             </CardHeader>
                             <CardContent>
-                                <SessionDepth sessionDepths={stats.sessionDepths} loading={workerLoading} />
+                                <SessionDepth sessionDepths={stats.sessionDepths} />
                             </CardContent>
                         </Card>
                     </div>
@@ -1172,7 +1229,7 @@ export function MetricsPage() {
                                 </CardTitle>
                             </CardHeader>
                             <CardContent>
-                                <DropOffPoint avgEpisodes={stats.dropOffAvg} loading={workerLoading} />
+                                <DropOffPoint avgEpisodes={stats.dropOffAvg} />
                             </CardContent>
                         </Card>
                         <Card className="rounded-2xl border-border/40 bg-card/50 shadow-sm">
@@ -1184,7 +1241,7 @@ export function MetricsPage() {
                                 </CardTitle>
                             </CardHeader>
                             <CardContent>
-                                <ComebackRate titles={stats.comebackTitles} loading={workerLoading} />
+                                <ComebackRate titles={stats.comebackTitles} />
                             </CardContent>
                         </Card>
                     </div>
@@ -1195,7 +1252,7 @@ export function MetricsPage() {
                                 <h2 className="text-sm font-semibold">Franchise Focus</h2>
                                 <StatusChip variant="muted">{stats.franchiseFocus?.length || 0} groups</StatusChip>
                             </div>
-                            <FranchiseBars franchiseFocus={stats.franchiseFocus} loading={workerLoading} />
+                            <FranchiseBars franchiseFocus={stats.franchiseFocus} />
                         </div>
 
                         {/* BINGE VELOCITY */}
@@ -1204,18 +1261,22 @@ export function MetricsPage() {
                                 <h2 className="text-sm font-semibold">Binge Velocity</h2>
                                 <StatusChip variant="muted">{stats.contentVelocity?.length || 0} tracked</StatusChip>
                             </div>
-                            <VelocityChart contentVelocity={stats.contentVelocity} loading={workerLoading} />
+                            <VelocityChart contentVelocity={stats.contentVelocity} />
                         </div>
 
                 </TabsContent >
                 </> )}
             </Tabs >
 
+            {detailModalSeen && (
+            <Suspense fallback={null}>
             <ActivityDetailModal
                 open={!!detailItem}
-                onOpenChange={(open) => { if (!open) setDetailItem(null) }}
+                onOpenChange={(open: boolean) => { if (!open) setDetailItem(null) }}
                 item={detailItem}
             />
+            </Suspense>
+            )}
         </div >
     )
 }

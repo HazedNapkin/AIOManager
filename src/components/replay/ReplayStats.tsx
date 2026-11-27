@@ -1,15 +1,16 @@
 import { useEffect, useState, useRef } from 'react'
-import { motion, animate, useInView } from 'framer-motion'
+import { motion, animate, useInView, useReducedMotion } from 'framer-motion'
 import { ReplayData } from '@/types/ReplayTypes'
 
 interface ReplayStatsProps {
     data: ReplayData
+    estimatedHours?: number
 }
 
-export function ReplayStats({ data }: ReplayStatsProps) {
+export function ReplayStats({ data, estimatedHours = 0 }: ReplayStatsProps) {
     const stats = [
         { label: 'Titles Watched', value: data.totalTitles, sub: `${data.totalUniqueDiscoveries || 0} Total Discoveries` },
-        { label: 'Hours Streamed', value: data.totalHours, sub: 'Days equivalent: ' + Math.floor(data.totalHours / 24) },
+        { label: 'Hours Streamed', value: data.totalHours, sub: 'Days equivalent: ' + Math.floor(data.totalHours / 24) + (estimatedHours > 0 ? ` · ${estimatedHours.toLocaleString()} h estimated` : '') },
         { label: 'Longest Binge', value: data.longestStreak, sub: 'Consecutive day streak' },
         { label: 'Monthly Avg', value: data.avgTitlesPerMonth, sub: 'Steady engagement' }
     ]
@@ -58,9 +59,14 @@ function Counter({ value }: { value: number }) {
     const [display, setDisplay] = useState(0)
     const ref = useRef(null)
     const isInView = useInView(ref, { once: true, margin: "0px" })
+    const reduceMotion = useReducedMotion()
 
     useEffect(() => {
         if (!isInView) return
+        if (reduceMotion) {
+            setDisplay(value)
+            return
+        }
 
         const controls = animate(0, value, {
             duration: 1.5,
@@ -68,7 +74,7 @@ function Counter({ value }: { value: number }) {
             onUpdate: (latest) => setDisplay(Math.floor(latest))
         })
         return () => controls.stop()
-    }, [value, isInView])
+    }, [value, isInView, reduceMotion])
 
     return <span ref={ref}>{display.toLocaleString()}</span>
 }

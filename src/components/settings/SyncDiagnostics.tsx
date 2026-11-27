@@ -1,12 +1,10 @@
 import * as React from "react"
-import { SquircleOverlay } from "@/components/ui/squircle-overlay"
 import { useSyncStore } from "@/store/syncStore"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
 import {
-    History,
     CloudUpload,
     CloudDownload,
     AlertCircle,
@@ -40,7 +38,7 @@ function DiagnosticStat({
             tone === 'destructive' && "border-destructive/25 bg-destructive/5",
             tone === 'muted' && "border-border/35"
         )}>
-            <div className="mb-2 flex items-center gap-2 text-xs font-medium uppercase text-muted-foreground">
+            <div className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground">
                 <span className={cn(
                     "inline-flex h-6 w-6 items-center justify-center rounded-lg border border-border/35 bg-muted/25",
                     tone === 'success' && "border-success/20 bg-success/10 text-success",
@@ -117,10 +115,6 @@ export function SyncDiagnostics() {
     return (
         <div data-theme-part="panel" className="overflow-hidden rounded-[1.75rem] border border-border/45 bg-card/80 shadow-sm">
             <div className="flex items-center gap-3 p-4">
-                <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-border/35 bg-muted/25">
-                    <SquircleOverlay />
-                    <History className="relative z-10 h-4 w-4 text-muted-foreground" />
-                </div>
                 <div>
                     <h3 className="text-sm font-semibold">Advanced Cloud Sync Diagnostics</h3>
                     <p className="text-xs text-muted-foreground">History logs and manual overrides</p>
@@ -192,7 +186,7 @@ export function SyncDiagnostics() {
 
 
                     <div className="space-y-2">
-                        <h4 className="text-xs font-medium uppercase text-foreground/60 flex items-center gap-2">
+                        <h4 className="text-xs font-medium text-foreground/60 flex items-center gap-2">
                             Sync Event Log (Latest 50)
                             <Badge variant="outline" className="text-xs py-0 px-1.5 h-4 font-normal">Session Only</Badge>
                         </h4>

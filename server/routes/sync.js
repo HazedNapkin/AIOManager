@@ -1,16 +1,27 @@
 import crypto from 'crypto'
 import db from '../db.js'
+import { kvHeadIndexed, kvHeadSource } from '../lib/kv-head.js'
 import { encrypt, decrypt } from '../crypto.js'
 import { PRIMARY_KEY, FALLBACK_KEYS } from '../keys.js'
-import { getCachedAuth, setCachedAuth, invalidateCachedAuth, hashAuthPassword } from '../state.js'
+import { getCachedAuth, getCachedAuthBound, setCachedAuth, invalidateCachedAuth, hashAuthPassword, passwordCacheKey } from '../state.js'
 import { timingSafeEqual } from '../auth.js'
 import { hashApiKey } from '../api-keys.js'
-import { writeEncryptedIfChanged } from '../db-guards.js'
+import { isSessionDevice } from '../lib/session-key.js'
 import { invalidateCanonicalAddons } from './hydra.js'
+import { invalidateCanonicalForOwner } from '../hydra/canonical-cache.js'
+import { invalidateUserKeys } from '../lib/user-key-cache.js'
+import { metadataCache } from '../lib/metadata-cache.js'
 import { listStremioCredentialedAccountIds } from '../lib/stremio-credentials.js'
-import { hashSyncPassword, isScryptHash, verifySyncPassword, upgradeLegacyPasswordHash } from '../lib/sync-password.js'
-import { isRegistrationsClosed } from '../config.js'
+import { hashSyncPassword, isScryptHash, verifySyncPassword, upgradeLegacyPasswordHash, prepareLegacyPasswordUpgrade, applyLegacyPasswordUpgrade } from '../lib/sync-password.js'
+import { isRegistrationsClosed, isReadOnlyReplica } from '../config.js'
+import { assertAccountActive, assertWritablePrimary, refreshAccountAdminState } from '../admin/account-state.js'
+import { invalidateSyncResponseCache, getSyncResponseCache, getSyncResponseCacheVariant, setSyncResponseCache, negotiateSyncResponseEncoding, syncResponseCacheStats, peekSyncResponseCacheHash } from '../lib/sync-response-cache.js'
+import { decodeCanonicalAddonsV2 } from '../lib/canonical-addons-v2.js'
+import { noteSyncWrite } from '../lib/wal-checkpoint.js'
 import { trace } from '../utils/trace.js'
+import { maskContext } from '../utils/log-helpers.js'
+import { globalWebhookKey } from '../autopilot/global-webhook.js'
+import { isAcceptableNewId } from '../lib/ids.js'
 
 function buildMultiRowPlaceholders(numRows, numCols) {
     const rows = []
@@ -27,10 +38,27 @@ function buildMultiRowPlaceholders(numRows, numCols) {
 
 const KV_HISTORY_KEEP = 3
 
-async function registerApiKeys(tx, id, apiKeys, pushedAccounts) {
-    const existingKeyAccounts = new Set(
-        (await tx.query('SELECT DISTINCT account_id FROM account_api_keys WHERE sync_user = $1', [id])).map(r => r.account_id),
-    )
+function readApiKeys(db, id) {
+    return db.query('SELECT account_id, api_key_hash FROM account_api_keys WHERE sync_user = $1', [id])
+}
+
+async function registerApiKeys(tx, id, apiKeys, pushedAccounts, existingRows) {
+    const existingKeyAccounts = new Set(existingRows.map(r => r.account_id))
+    const apiKeyRows = []
+    const seenHashes = new Map()
+    for (const [accountId, apiKey] of Object.entries(apiKeys)) {
+        if (typeof apiKey !== 'string' || !apiKey) continue
+        const h = hashApiKey(apiKey)
+        const existing = seenHashes.get(h)
+        if (existing !== undefined) apiKeyRows[existing] = null
+        seenHashes.set(h, apiKeyRows.length)
+        apiKeyRows.push([accountId, id, h, Date.now()])
+    }
+    const dedupedRows = apiKeyRows.filter(Boolean)
+    const existingPairs = existingRows.map(row => `${row.account_id}\u0000${row.api_key_hash}`).sort()
+    const incomingPairs = dedupedRows.map(row => `${row[0]}\u0000${row[2]}`).sort()
+    if (existingPairs.length === incomingPairs.length && existingPairs.every((pair, i) => pair === incomingPairs[i])) return
+
     if (pushedAccounts) {
         const presentIds = new Set(pushedAccounts.map(a => a && a.id).filter(Boolean))
         const retained = [...existingKeyAccounts].filter(accId => presentIds.has(accId) && !(accId in apiKeys))
@@ -46,17 +74,6 @@ async function registerApiKeys(tx, id, apiKeys, pushedAccounts) {
     } else {
         await tx.run('DELETE FROM account_api_keys WHERE sync_user = $1', [id])
     }
-    const apiKeyRows = []
-    const seenHashes = new Map()
-    for (const [accountId, apiKey] of Object.entries(apiKeys)) {
-        if (typeof apiKey !== 'string' || !apiKey) continue
-        const h = hashApiKey(apiKey)
-        const existing = seenHashes.get(h)
-        if (existing !== undefined) apiKeyRows[existing] = null
-        seenHashes.set(h, apiKeyRows.length)
-        apiKeyRows.push([accountId, id, h, Date.now()])
-    }
-    const dedupedRows = apiKeyRows.filter(Boolean)
     const API_KEY_CHUNK = 100
     for (let i = 0; i < dedupedRows.length; i += API_KEY_CHUNK) {
         const chunk = dedupedRows.slice(i, i + API_KEY_CHUNK)
@@ -67,28 +84,152 @@ async function registerApiKeys(tx, id, apiKeys, pushedAccounts) {
         await tx.run(sql, params)
     }
 }
+function hasNewApiKey(existing, apiKeys) {
+    const keys = new Map()
+    for (const row of existing) {
+        if (!keys.has(row.account_id)) keys.set(row.account_id, new Set())
+        keys.get(row.account_id).add(row.api_key_hash)
+    }
+    for (const [accountId, apiKey] of Object.entries(apiKeys)) {
+        if (typeof apiKey === 'string' && apiKey && !keys.get(accountId)?.has(hashApiKey(apiKey))) return true
+    }
+    return false
+}
 
 async function archiveCurrentKV(tx, key, authUser) {
     try {
         const now = Date.now()
-        await tx.run(
-            `INSERT INTO kv_store_history (key, value, password, updated_at, content_hash, archived_at)
-             SELECT key, value, password, updated_at, content_hash, $1 FROM kv_store WHERE key = $2`,
-            [now, key]
-        )
-        await tx.run(
-            `DELETE FROM kv_store_history WHERE key = $1 AND archived_at NOT IN (
-                 SELECT archived_at FROM kv_store_history WHERE key = $2 ORDER BY archived_at DESC LIMIT $3
-             )`,
-            [key, key, KV_HISTORY_KEEP]
-        )
-        trace('syncRoute', 'kv.archived', { accountId: key, by: authUser || 'system' })
+        let archived = false
+        await tx.bestEffort(async () => {
+            const newest = await tx.get(
+                'SELECT archived_at FROM kv_store_history WHERE key = $1 ORDER BY archived_at DESC LIMIT 1',
+                [key],
+            )
+            if (newest && now - Number(newest.archived_at) < 10 * 60 * 1000) return
+            archived = true
+            await tx.run(
+                `INSERT INTO kv_store_history (key, value, password, updated_at, content_hash, archived_at)
+                 SELECT key, value, password, updated_at, content_hash, $1 FROM kv_store WHERE key = $2`,
+                [now, key]
+            )
+            await tx.run(
+                `DELETE FROM kv_store_history WHERE key = $1 AND archived_at NOT IN (
+                     SELECT archived_at FROM kv_store_history WHERE key = $2 ORDER BY archived_at DESC LIMIT $3
+                 )`,
+                [key, key, KV_HISTORY_KEEP]
+            )
+        })
+        if (archived) trace('syncRoute', 'kv.archived', { accountId: key, by: authUser || 'system' })
     } catch (err) {
         trace('syncRoute', 'kv.archive.failed', { accountId: key, error: err && err.message })
     }
 }
 
-export function registerSyncRoutes(fastify) {
+/**
+ * Structural JSON equality for the skip path: object key order is ignored (a
+ * stored list written by another writer may serialize the same content with
+ * different key order or spacing), array order is significant, and primitive
+ * values must match exactly. Operates on parsed JSON only.
+ */
+function jsonStructurallyEqual(a, b) {
+    if (a === b) return true
+    if (Array.isArray(a) || Array.isArray(b)) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+        return a.every((item, i) => jsonStructurallyEqual(item, b[i]))
+    }
+    if (a !== null && b !== null && typeof a === 'object' && typeof b === 'object') {
+        const keys = Object.keys(a)
+        if (keys.length !== Object.keys(b).length) return false
+        return keys.every(k => Object.prototype.hasOwnProperty.call(b, k) && jsonStructurallyEqual(a[k], b[k]))
+    }
+    return false
+}
+
+// A hub whose stored list differs from a re-pushed snapshot is rejected on every
+// byte-identical skip, and a stuck client re-pushes the same envelope forever:
+// warn on the first mismatch per hub per process, then drop to debug. The trace
+// event stays on every occurrence.
+const skipMismatchWarned = new Set()
+const SKIP_MISMATCH_WARNED_MAX = 5000
+
+/**
+ * Receipts for a byte-identical re-push (the skip path). The first attempt may
+ * have committed on the server while its response was lost, so an empty receipt
+ * map would strand the caller's merge base for entries that DID land. Verify
+ * each submitted entry against the workspace-scoped store: 'unchanged' only for
+ * structurally equal parsed JSON (object key order ignored, array order and
+ * primitives exact), 'rejected' otherwise. Never claims or writes rows, and
+ * never rewrites a stored row whose bytes merely differ in serialization.
+ * Also reports each verified hub's stored-plaintext hash as its base version.
+ */
+async function skipPathCanonicalReceipts(tx, id, canonicalAddons, log) {
+    const receipts = {}
+    const reasons = {}
+    const versions = {}
+    if (!canonicalAddons || typeof canonicalAddons !== 'object') return { receipts, reasons, versions }
+    const submitted = Object.entries(canonicalAddons).filter(([accountId, addons]) => accountId && Array.isArray(addons))
+    const stored = new Map()
+    const CHUNK = 100
+    for (let i = 0; i < submitted.length; i += CHUNK) {
+        const ids = submitted.slice(i, i + CHUNK).map(([accountId]) => accountId)
+        const inList = ids.map((_, j) => `$${j + 2}`).join(', ')
+        const rows = await tx.query(
+            `SELECT account_id, addon_list FROM account_canonical_addons WHERE sync_user = $1 AND account_id IN (${inList})`,
+            [id, ...ids],
+        )
+        for (const r of rows) stored.set(r.account_id, r.addon_list)
+    }
+    for (const [accountId, addons] of submitted) {
+        const encrypted = stored.get(accountId)
+        let verified = false
+        if (encrypted) {
+            // Compare parsed JSON structurally, not bytes: another writer may have
+            // stored the same list with a different object-key order or spacing, and
+            // a byte check would reject that hub on every skip forever while the
+            // skip path keeps being chosen. The stored row itself is never rewritten.
+            try {
+                const plaintext = decrypt(encrypted, FALLBACK_KEYS)
+                verified = jsonStructurallyEqual(JSON.parse(plaintext), addons)
+                if (verified) versions[accountId] = crypto.createHash('sha256').update(plaintext).digest('hex')
+            } catch {}
+        }
+        if (verified) {
+            receipts[accountId] = 'unchanged'
+        } else {
+            // Rejected rather than omitted: the push's snapshot is not what the
+            // server holds, and an omitted entry is indistinguishable from a
+            // receipt-less older server once mixed with confirmed ones.
+            receipts[accountId] = 'rejected'
+            reasons[accountId] = 'not-applied'
+            const firstMismatch = !skipMismatchWarned.has(accountId)
+            if (firstMismatch) {
+                if (skipMismatchWarned.size >= SKIP_MISMATCH_WARNED_MAX) skipMismatchWarned.delete(skipMismatchWarned.values().next().value)
+                skipMismatchWarned.add(accountId)
+            }
+            const fields = { category: 'Sync', fmt: 'sync.canonical_skip', acct: accountId, reason: 'skip-mismatch' }
+            const text = `Canonical skip check: stored list for ${maskContext(accountId)} differs from the resubmitted snapshot.`
+            if (firstMismatch) log.warn(fields, text)
+            else log.debug({ ...fields, repeat: true }, text)
+            trace('syncRoute', 'canonical.skip_mismatch', { accountId: id, hub: maskContext(accountId) })
+        }
+    }
+    return { receipts, reasons, versions }
+}
+
+const LIVE_PULL_MIN_BYTES = 1024 * 1024
+const livePullBuffers = new Map()
+const livePullRegistry = new FinalizationRegistry((key) => {
+    const ref = livePullBuffers.get(key)
+    if (ref && !ref.deref()) livePullBuffers.delete(key)
+})
+
+function rememberLivePull(key, bytes) {
+    if (!key) return
+    livePullBuffers.set(key, new WeakRef(bytes))
+    livePullRegistry.register(bytes, key)
+}
+
+export function registerSyncRoutes(fastify, { autopilotEngine = null } = {}) {
     fastify.get('/api/sync/:id', {
         config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
         schema: {
@@ -106,6 +247,8 @@ export function registerSyncRoutes(fastify) {
             }
         }
     }, async (request, reply) => {
+        // Account state gate: first statement, outside the try below, before any read.
+        await assertAccountActive(request.params.id)
         const { id } = request.params
         const password = request.headers['x-sync-password']
         const start = Date.now()
@@ -118,12 +261,21 @@ export function registerSyncRoutes(fastify) {
         }
 
         try {
-            // A conditional refresh only needs the encrypted blob when its revision changed.
-            // Keep password and revision in the same read; authentication still precedes 304.
-            const row = await db.get(
-                'SELECT CASE WHEN content_hash = $1 THEN NULL ELSE value END AS value, password, content_hash FROM kv_store WHERE key = $2',
-                [request.headers['if-none-match'] || null, id]
-            )
+            // One statement decides auth, revision and body from a single snapshot; the blob
+            // column is suppressed only when the request etag or the warm cache can answer
+            // without it, so a cached or 304 pull never reads the stored value.
+            const ifNoneMatch = request.headers['if-none-match'] || null
+            // With the head index the blob is left out here and read by the refetch below only when it is served.
+            // The auth head only answers a matching conditional pull; a pull that needs the body reads the current row.
+            const authHead = request.deviceAuth?.accountUuid === id ? request.deviceAuth.head : null
+            let row = authHead && ifNoneMatch && authHead.content_hash === ifNoneMatch
+                ? { password: authHead.password, content_hash: authHead.content_hash, value: null }
+                : kvHeadIndexed()
+                    ? await db.get(`SELECT password, content_hash, NULL AS value FROM ${kvHeadSource()} WHERE key = $1`, [id])
+                    : await db.get(
+                        'SELECT password, content_hash, CASE WHEN content_hash = $1 OR content_hash = $2 THEN NULL ELSE value END AS value FROM kv_store WHERE key = $3',
+                        [ifNoneMatch, peekSyncResponseCacheHash(id), id]
+                    )
 
             if (!row) {
                 trace('syncRoute', 'pull.error', { accountId: id, error: 'not-found' })
@@ -131,7 +283,7 @@ export function registerSyncRoutes(fastify) {
                 return { error: 'Unauthorized: Invalid credentials' }
             }
 
-            const cachedPw = request.deviceAuth?.accountUuid === id ? null : getCachedAuth('sync:' + id)
+            const cachedPw = request.deviceAuth?.accountUuid === id ? null : getCachedAuth(passwordCacheKey(id))
             if (cachedPw && timingSafeEqual(cachedPw, hashAuthPassword(password))) {
             } else if (request.deviceAuth?.accountUuid !== id) {
                 const verified = await verifySyncPassword(password, row.password)
@@ -141,35 +293,81 @@ export function registerSyncRoutes(fastify) {
                     authorized = !!decryptedPassword && timingSafeEqual(decryptedPassword, password)
                 }
                 if (!authorized) {
-                    fastify.log.warn({ category: 'Sync' }, `[${id}] Unauthorized: Password mismatch.`)
+                    fastify.log.warn({ category: 'Sync', fmt: 'sync.auth_rejected', acct: id }, `[${maskContext(id)}] Unauthorized: Password mismatch.`)
                     trace('syncRoute', 'pull.error', { accountId: id, error: 'password-mismatch' })
                     reply.status(401);
                     return { error: 'Unauthorized: Invalid credentials' }
                 }
-                setCachedAuth('sync:' + id, password)
+                setCachedAuth(passwordCacheKey(id), password, row.password)
             }
 
-            if (row.content_hash && request.headers['if-none-match'] === row.content_hash) {
+            if (row.content_hash && ifNoneMatch === row.content_hash) {
                 trace('syncRoute', 'pull.not_modified', { accountId: id, timing: Date.now() - start })
                 reply.status(304)
                 reply.header('ETag', row.content_hash)
                 return reply.send()
             }
 
+            let cachedResponse = row.content_hash ? getSyncResponseCache(id, row.content_hash) : null
+            if (!cachedResponse && row.value == null) {
+                // Suppressed blob with no cache entry (evicted mid-request): refetch plain,
+                // still bound to the authenticated credential and this request's etag.
+                const fresh = await db.get('SELECT value, password, content_hash FROM kv_store WHERE key = $1', [id])
+                if (!fresh || fresh.password !== row.password) {
+                    trace('syncRoute', 'pull.error', { accountId: id, error: 'not-found' })
+                    reply.status(401);
+                    return { error: 'Unauthorized: Invalid credentials' }
+                }
+                row = fresh
+                if (row.content_hash && ifNoneMatch === row.content_hash) {
+                    trace('syncRoute', 'pull.not_modified', { accountId: id, timing: Date.now() - start })
+                    reply.status(304)
+                    reply.header('ETag', row.content_hash)
+                    return reply.send()
+                }
+                cachedResponse = row.content_hash ? getSyncResponseCache(id, row.content_hash) : null
+            }
+            if (cachedResponse) {
+                const encoding = negotiateSyncResponseEncoding(request)
+                const variantBytes = encoding ? await getSyncResponseCacheVariant(id, row.content_hash, encoding) : null
+                if (variantBytes) {
+                    trace('syncRoute', 'pull.success', { accountId: id, bytes: cachedResponse.bytes, cache: 'hit-compressed', encoding, cacheStats: syncResponseCacheStats(), timing: Date.now() - start })
+                    reply.header('ETag', row.content_hash)
+                    reply.header('content-type', 'application/json; charset=utf-8')
+                    reply.header('content-encoding', encoding)
+                    reply.header('vary', 'accept-encoding')
+                    return reply.send(variantBytes)
+                }
+                trace('syncRoute', 'pull.success', { accountId: id, bytes: cachedResponse.bytes, cache: 'hit', cacheStats: syncResponseCacheStats(), timing: Date.now() - start })
+                reply.header('ETag', row.content_hash)
+                reply.header('content-type', 'application/json; charset=utf-8')
+                return reply.send(cachedResponse.serialized)
+            }
+
+            // An oversize blob skips the response cache, so share one buffer across parallel pulls of the same revision.
+            const liveKey = row.content_hash ? `${id}:${row.content_hash}` : null
+            const live = liveKey ? livePullBuffers.get(liveKey)?.deref() : undefined
+            if (live) {
+                trace('syncRoute', 'pull.success', { accountId: id, bytes: live.length, cache: 'live', timing: Date.now() - start })
+                reply.header('ETag', row.content_hash)
+                reply.header('content-type', 'application/json; charset=utf-8')
+                return reply.send(live)
+            }
             const decryptedValueStr = decrypt(row.value, FALLBACK_KEYS)
             const needsMigration = (row.password && typeof row.password === 'string' && !isScryptHash(row.password)) ||
                 (row.value && typeof row.value === 'string' && !row.value.includes(':'))
 
-            if (needsMigration) {
-                fastify.log.info({ category: 'Sync' }, `[${id}] Upgrading sync data to Zero-Knowledge storage.`)
+            // A read replica never writes, this best-effort upgrade included; the primary upgrades the row on its next pull.
+            if (needsMigration && !isReadOnlyReplica()) {
+                fastify.log.info({ category: 'Sync', fmt: 'sync.zk_upgrade', acct: id, ms: Date.now() - start }, `[${maskContext(id)}] Upgrading sync data to Zero-Knowledge storage.`)
                 // Device-authed requests carry a token in x-sync-password; it must never become the stored account password.
                 const storedPass = request.deviceAuth
                     ? row.password
                     : (isScryptHash(row.password) ? row.password : await hashSyncPassword(password))
                 const encryptedVal = encrypt(decryptedValueStr, PRIMARY_KEY)
-                db.run('UPDATE kv_store SET password = $1, value = $2, updated_at = $3 WHERE key = $4',
-                    [storedPass, encryptedVal, Date.now(), id]).catch(err => {
-                        fastify.log.error({ category: 'Sync' }, `[${id}] Migration write failed: ${err.message}`)
+                db.run('UPDATE kv_store SET password = $1, value = $2, updated_at = $3 WHERE key = $4 AND value = $5',
+                    [storedPass, encryptedVal, Date.now(), id, row.value]).catch(err => {
+                        fastify.log.error({ category: 'Sync' }, `[${maskContext(id)}] Migration write failed: ${err.message}`)
                     })
             }
 
@@ -178,7 +376,7 @@ export function registerSyncRoutes(fastify) {
                 try {
                     syncData = typeof decryptedValueStr === 'string' ? JSON.parse(decryptedValueStr) : decryptedValueStr
                 } catch (e) {
-                    fastify.log.warn({ category: 'Sync' }, `[${id}] Failed to parse sync data: ${e.message}`)
+                    fastify.log.warn({ category: 'Sync' }, `[${maskContext(id)}] Failed to parse sync data: ${e.message}`)
                     syncData = {}
                 }
             }
@@ -187,11 +385,24 @@ export function registerSyncRoutes(fastify) {
             if (syncData && typeof syncData === 'object' && !Array.isArray(syncData)) {
                 delete syncData.canonicalAddons
             }
-            trace('syncRoute', 'pull.success', { accountId: id, bytes: payloadBytes, timing: Date.now() - start })
+            if (syncData && typeof syncData === 'object' && !Array.isArray(syncData) && row.content_hash) {
+                // Serialize once with the route's own serializer; a later hit returns
+                // these exact bytes (probe-verified identical to the object path).
+                const serialized = reply.serialize(syncData)
+                const cached = setSyncResponseCache(id, row.content_hash, serialized)
+                trace('syncRoute', 'pull.success', { accountId: id, bytes: payloadBytes, cache: 'miss', cacheStats: syncResponseCacheStats(), timing: Date.now() - start })
+                if (row.content_hash) reply.header('ETag', row.content_hash)
+                reply.header('content-type', 'application/json; charset=utf-8')
+                if (cached || serialized.length < LIVE_PULL_MIN_BYTES) return reply.send(serialized)
+                const bytes = Buffer.from(serialized, 'utf8')
+                rememberLivePull(liveKey, bytes)
+                return reply.send(bytes)
+            }
+            trace('syncRoute', 'pull.success', { accountId: id, bytes: payloadBytes, cache: 'bypass', timing: Date.now() - start })
             if (row.content_hash) reply.header('ETag', row.content_hash)
             return syncData && typeof syncData === 'object' ? syncData : {}
         } catch (err) {
-            fastify.log.error({ category: 'Sync' }, `[${id}] GET Error: ${err.message}`)
+            fastify.log.error({ category: 'Sync', fmt: 'sync.error', op: 'pull', acct: id, err }, `[${maskContext(id)}] GET Error: ${err.message}`)
             trace('syncRoute', 'pull.error', { accountId: id, error: err.message, timing: Date.now() - start })
             reply.status(500);
             return { error: 'Server error, please try again later.' }
@@ -212,6 +423,9 @@ export function registerSyncRoutes(fastify) {
         }
     }, async (request, reply) => {
         const postStart = Date.now()
+        // Account state gate ahead of the transaction; outside the try below.
+        await assertAccountActive(request.params.id)
+        await assertWritablePrimary()
         try {
         const { id } = request.params
         const password = request.headers['x-sync-password']
@@ -223,24 +437,6 @@ export function registerSyncRoutes(fastify) {
             reply.status(400);
             return { error: 'Missing ID or Password header' }
         }
-
-        const bodyStr = JSON.stringify(data)
-        const contentHash = crypto.createHash('sha256').update(bodyStr).digest('hex')
-        const clientSyncedAt = data.syncedAt ? new Date(data.syncedAt).getTime() : 0
-        const force = data.force === true
-        // contentHint is the client's hash of its logical state (pre-syncedAt stamp); unlike
-        // content_hash (over the random-IV envelope, never stable), a match proves the logical
-        // content is unchanged so archive/rewrite/apiKeys churn and the updated_at bump skip.
-        const clientHint = typeof data.contentHint === 'string' ? data.contentHint.slice(0, 64) : null
-        // Revision base the client applied (its lastSyncedCloudEtag). Comparing
-        // revisions mistakes no clock for another writer: a slow device clock no
-        // longer self-conflicts, and rapid concurrent writes differing by <5s
-        // still conflict via hash mismatch. Null for first pushes / legacy
-        // snapshots: those fall back to the timestamp guard below.
-        const clientBase = typeof data.baseContentHash === 'string' && data.baseContentHash ? data.baseContentHash : null
-        const serverTime = new Date().toISOString()
-        data.syncedAt = serverTime
-        const storedStr = JSON.stringify(data)
 
         const serverStremioCredentialedAccounts = await listStremioCredentialedAccountIds(id)
 
@@ -262,34 +458,202 @@ export function registerSyncRoutes(fastify) {
         // scrypt (N=16384) must never run while the global SQLite tx queue is held
         // (finding #4): the hash depends only on headers, so compute it before the tx.
         // Device-authed pushes keep the stored password, so no hash is needed for them.
-        const precomputedHashedPass = request.deviceAuth ? null : await hashSyncPassword(password)
+        // For an EXISTING row the stored scrypt hash already verifies this exact
+        // password (a mismatch 401s below), so the UPDATE below keeps row.password and
+        // only a possible REGISTRATION (row missing) pays the KDF — still outside the tx.
+        // Password verification also runs before the tx; inside the tx only a string
+        // compare re-checks that the stored credential is still the exact one verified.
+        // The pre-tx result stays request-local: nothing reaches the shared auth cache
+        // until the locked in-tx row confirms that exact credential, so a racing
+        // request can never reuse a half-finished verification.
+        const deviceSameAccount = request.deviceAuth?.accountUuid === id
+        const preTxRow = deviceSameAccount ? null : await db.get(`SELECT password, content_hash, content_hint, updated_at FROM ${kvHeadSource()} WHERE key = $1`, [id])
+        const preTxPassword = preTxRow?.password ?? null
+        const rowMayExist = request.deviceAuth || preTxRow != null
+        if (!rowMayExist && !isAcceptableNewId(id)) {
+            reply.status(400);
+            return { error: 'Workspace ids may only use up to 128 characters without colons or control characters.' }
+        }
+        const precomputedHashedPass = (request.deviceAuth || rowMayExist) ? null : await hashSyncPassword(password)
 
-        return await db.tx(async (tx) => {
+        // Pre-tx verification against the just-read stored credential. A failure is
+        // deferred, not answered: the row may legally change before the tx lands (a
+        // client presenting the newer password after a racing restore must still
+        // authenticate), and the in-tx re-check below stays the decision point then.
+        // preVerified is an explicit boolean because verifiedPassword cannot carry the
+        // outcome on its own: a NULL stored password also reads as null, and a
+        // passwordless row must never authorize (P1-a).
+        let preVerified = false
+        let verifiedPassword = null // exact stored string the pre-tx check authenticated
+        let legacyUpgrade = null // { legacy, hashed } pending upgrade of a legacy-format row
+        if (!deviceSameAccount && preTxRow != null) {
+            const cachedPw = getCachedAuthBound(passwordCacheKey(id), preTxPassword)
+            if (cachedPw && timingSafeEqual(cachedPw, hashAuthPassword(password))) {
+                preVerified = true
+                verifiedPassword = preTxPassword
+            } else {
+                const verified = await verifySyncPassword(password, preTxPassword)
+                let authorized = verified === true
+                if (verified === null) {
+                    const decryptedPassword = decrypt(preTxPassword, FALLBACK_KEYS)
+                    if (decryptedPassword && timingSafeEqual(decryptedPassword, password)) {
+                        authorized = true
+                        // Legacy upgrade KDF runs here, outside the tx; the write itself
+                        // is applied inside the tx below, exactly where it used to happen.
+                        const hashed = await prepareLegacyPasswordUpgrade(id, password)
+                        if (hashed) legacyUpgrade = { legacy: preTxPassword, hashed }
+                    }
+                }
+                if (authorized) {
+                    preVerified = true
+                    verifiedPassword = preTxPassword
+                }
+            }
+        }
+
+        const clientSyncedAt = data.syncedAt ? new Date(data.syncedAt).getTime() : 0
+        const force = data.force === true
+        // contentHint is the client's hash of its logical state (pre-syncedAt stamp); unlike
+        // content_hash (over the random-IV envelope, never stable), a match proves the logical
+        // content is unchanged so archive/rewrite/apiKeys churn and the updated_at bump skip.
+        const clientHint = typeof data.contentHint === 'string' ? data.contentHint.slice(0, 64) : null
+        // Revision base the client applied (its lastSyncedCloudEtag). Comparing
+        // revisions mistakes no clock for another writer: a slow device clock no
+        // longer self-conflicts, and rapid concurrent writes differing by <5s
+        // still conflict via hash mismatch. Null for first pushes / legacy
+        // snapshots: those fall back to the timestamp guard below.
+        const clientBase = typeof data.baseContentHash === 'string' && data.baseContentHash ? data.baseContentHash : null
+
+        // Postgres only: on SQLite a read outside the tx shares its connection and can see uncommitted writes.
+        const head = deviceSameAccount ? request.deviceAuth.head : preTxRow
+        if (db.type === 'postgres' && clientHint && !keysChanged && head && head.content_hint === clientHint
+            && (deviceSameAccount || timingSafeEqual(getCachedAuthBound(passwordCacheKey(id), head.password), hashAuthPassword(password)))) {
+            const serverUpdated = head.updated_at || 0
+            const hasRevisionBase = clientBase !== null && head.content_hash != null
+            const blocked = !force && (hasRevisionBase
+                ? clientBase !== head.content_hash
+                : clientSyncedAt > 0 && serverUpdated > 0 && clientSyncedAt < serverUpdated - 5000)
+            const decoded = blocked || data.canonicalAddonsV2 === undefined ? null : decodeCanonicalAddonsV2(data.canonicalAddonsV2)
+            if (!blocked && (decoded || data.canonicalAddonsV2 === undefined)
+                && !(request.deviceAuth && isSessionDevice(request.headers['x-sync-device']) && data.apiKeys && typeof data.apiKeys === 'object' && hasNewApiKey(await readApiKeys(db, id), data.apiKeys))) {
+                const expanded = decoded && (!data.canonicalAddons || typeof data.canonicalAddons !== 'object')
+                const skipCanonical = await skipPathCanonicalReceipts(db, id, expanded ? decoded.accounts : data.canonicalAddons, fastify.log)
+                // A push that committed while the receipts were read must take the full path and return its conflict.
+                const current = await db.get(`SELECT content_hash FROM ${kvHeadSource()} WHERE key = $1`, [id])
+                if (current?.content_hash === head.content_hash) {
+                    if (!deviceSameAccount && getCachedAuthBound(passwordCacheKey(id), head.password)) setCachedAuth(passwordCacheKey(id), password, head.password)
+                    trace('syncRoute', 'push.success', { accountId: id, skipped: true, reason: 'unchanged', keysChanged, timing: Date.now() - postStart })
+                    return {
+                        success: true,
+                        syncedAt: serverUpdated > 0 ? new Date(Number(serverUpdated)).toISOString() : new Date().toISOString(),
+                        skipped: true,
+                        contentHash: head.content_hash,
+                        serverStremioCredentialedAccounts,
+                        canonical: skipCanonical.receipts,
+                        ...(expanded ? { canonicalAddonsV2: 'accepted' } : {}),
+                        ...(Object.keys(skipCanonical.versions).length > 0 ? { canonicalVersions: skipCanonical.versions } : {}),
+                        ...(Object.keys(skipCanonical.reasons).length > 0 ? { canonicalReasons: skipCanonical.reasons } : {}),
+                    }
+                }
+            }
+        }
+
+        const bodyStr = JSON.stringify(data)
+        const contentHash = crypto.createHash('sha256').update(bodyStr).digest('hex')
+        // The deduplicated canonical form is expanded for the canonical store (per hub,
+        // bounded) while the kv blob keeps the compact form: the blob's canonicalAddons
+        // is stripped on every read, and expanding a very large workspace inline would
+        // blow the runtime string limit for no reader. An old inline canonicalAddons
+        // field from an older tab is accepted and stored unchanged.
+        let expandedCanonicalAddons = null
+        // Echoed on success so the client knows its V2 canonical part was applied; a
+        // rolled-back server never sends it and the client resends inline.
+        let canonicalV2Ack = {}
+        if (data.canonicalAddonsV2 !== undefined) {
+            const decoded = decodeCanonicalAddonsV2(data.canonicalAddonsV2)
+            if (!decoded) {
+                trace('syncRoute', 'push.error', { accountId: id, error: 'malformed-canonical-addons-v2' })
+                reply.status(400)
+                return { error: 'Malformed canonicalAddonsV2 payload' }
+            }
+            if (!data.canonicalAddons || typeof data.canonicalAddons !== 'object') {
+                expandedCanonicalAddons = decoded.accounts
+                data.canonicalAddons = decoded.compact
+                canonicalV2Ack = { canonicalAddonsV2: 'accepted' }
+            }
+            delete data.canonicalAddonsV2
+        }
+        const canonicalAddonsSource = expandedCanonicalAddons ?? data.canonicalAddons
+        const serverTime = new Date().toISOString()
+        data.syncedAt = serverTime
+        const storedData = { ...data }
+        delete storedData.canonicalAddons
+        delete storedData.force
+        delete storedData.emptiedHubs
+        delete storedData.baseContentHash
+        delete storedData.contentHint
+        const storedStr = JSON.stringify(storedData)
+
+        const runPushTx = () => db.tx(async (tx) => {
             const row = await tx.get(
                 db.type === 'postgres'
                     ? 'SELECT password, content_hash, content_hint, updated_at FROM kv_store WHERE key = $1 FOR UPDATE'
-                    : 'SELECT password, content_hash, content_hint, updated_at FROM kv_store WHERE key = $1',
+                    : `SELECT password, content_hash, content_hint, updated_at FROM ${kvHeadSource()} WHERE key = $1`,
                 [id]
             )
 
+            const apiKeys = data.apiKeys
+            const pushedAccounts = Array.isArray(data.accounts) ? data.accounts : null
+            let lockedApiKeys
+            if (row && deviceSameAccount && row.password == null) {
+                reply.status(401);
+                return { error: 'Unauthorized: Password mismatch' }
+            }
             if (row) {
-                const cachedPw = request.deviceAuth?.accountUuid === id ? null : getCachedAuth('sync:' + id)
-                if (cachedPw && timingSafeEqual(cachedPw, hashAuthPassword(password))) {
-                } else if (request.deviceAuth?.accountUuid !== id) {
-                    const verified = await verifySyncPassword(password, row.password)
-                    let authorized = verified === true
-                    if (verified === null) {
-                        const decryptedPassword = decrypt(row.password, FALLBACK_KEYS)
-                        if (decryptedPassword && timingSafeEqual(decryptedPassword, password)) {
-                            authorized = true
-                            await upgradeLegacyPasswordHash(tx, id, password)
-                        }
+                let storedPassword = row.password
+                if (!deviceSameAccount && preVerified && row.password === verifiedPassword) {
+                    // The locked row holds exactly the credential verified before the tx,
+                    // so the string compare alone confirms authorization. Publishing the
+                    // cache entry here (not pre-tx) is what lets a racing restore's
+                    // invalidation win, and the binding to the exact credential means a
+                    // hit can only ever certify that same string.
+                    if (legacyUpgrade) {
+                        // Legacy row verified pre-tx: persist the scrypt upgrade inside this
+                        // tx (same write the old in-tx path performed) and store the new hash.
+                        storedPassword = await applyLegacyPasswordUpgrade(tx, id, legacyUpgrade.hashed) || storedPassword
                     }
-                    if (!authorized) {
+                    setCachedAuth(passwordCacheKey(id), password, storedPassword)
+                } else if (!deviceSameAccount) {
+                    // The stored credential is not the exact string verified before the tx:
+                    // it changed mid-request, the pre-tx check failed, or the row carries no
+                    // password at all. Re-run the original check against the locked row;
+                    // scrypt inside the tx is confined to this rare path.
+                    const cachedPw = getCachedAuthBound(passwordCacheKey(id), row.password)
+                    if (cachedPw && timingSafeEqual(cachedPw, hashAuthPassword(password))) {
+                    } else if (row.password === preTxPassword) {
+                        // Deterministic short-circuit: the pre-tx cache-miss check already
+                        // failed against this exact stored string (the scrypt compare and
+                        // the legacy decrypt compare are deterministic, and a NULL stored
+                        // password fails both), so fail now without paying the KDF again
+                        // while the tx queue is held.
                         reply.status(401);
                         return { error: 'Unauthorized: Password mismatch' }
+                    } else {
+                        const verified = await verifySyncPassword(password, row.password)
+                        let authorized = verified === true
+                        if (verified === null) {
+                            const decryptedPassword = decrypt(row.password, FALLBACK_KEYS)
+                            if (decryptedPassword && timingSafeEqual(decryptedPassword, password)) {
+                                authorized = true
+                                storedPassword = await upgradeLegacyPasswordHash(tx, id, password) || storedPassword
+                            }
+                        }
+                        if (!authorized) {
+                            reply.status(401);
+                            return { error: 'Unauthorized: Password mismatch' }
+                        }
+                        setCachedAuth(passwordCacheKey(id), password, storedPassword)
                     }
-                    setCachedAuth('sync:' + id, password)
                 }
 
                 const serverUpdated = row.updated_at || 0
@@ -311,21 +675,44 @@ export function registerSyncRoutes(fastify) {
                     return { success: true, conflict: true, syncedAt: currentSyncedAt, contentHash: row.content_hash ?? null, serverStremioCredentialedAccounts }
                 }
 
+                if (request.deviceAuth && isSessionDevice(request.headers['x-sync-device']) && apiKeys && typeof apiKeys === 'object') {
+                    lockedApiKeys = await readApiKeys(tx, id)
+                    if (hasNewApiKey(lockedApiKeys, apiKeys)) {
+                        reply.status(403)
+                        return { error: 'Password sign-in required', code: 'PASSWORD_AUTH_REQUIRED' }
+                    }
+                }
+
                 // Revision checks precede even the no-op paths: a stale hint cannot
                 // certify rejected local state or replace the winning key registry.
                 if ((clientHint && row.content_hint === clientHint) || row.content_hash === contentHash) {
                     trace('syncRoute', 'push.success', { accountId: id, skipped: true, reason: 'unchanged', keysChanged, timing: Date.now() - postStart })
-                    if (keysChanged && data.apiKeys && typeof data.apiKeys === 'object') {
-                        await registerApiKeys(tx, id, data.apiKeys, Array.isArray(data.accounts) ? data.accounts : null)
+                    if (keysChanged && apiKeys && typeof apiKeys === 'object') {
+                        await registerApiKeys(tx, id, apiKeys, pushedAccounts, lockedApiKeys ?? await readApiKeys(tx, id))
                     }
-                    return { success: true, syncedAt: currentSyncedAt, skipped: true, contentHash: row.content_hash, serverStremioCredentialedAccounts }
+                    // Receipts still describe what the server holds: a lost response
+                    // before this retry may have committed the canonical writes, and
+                    // empty receipts here would strand the caller's merge base.
+                    const skipCanonical = await skipPathCanonicalReceipts(tx, id, canonicalAddonsSource, fastify.log)
+                    return {
+                        success: true,
+                        syncedAt: currentSyncedAt,
+                        skipped: true,
+                        contentHash: row.content_hash,
+                        serverStremioCredentialedAccounts,
+                        canonical: skipCanonical.receipts,
+                        ...canonicalV2Ack,
+                        ...(Object.keys(skipCanonical.versions).length > 0 ? { canonicalVersions: skipCanonical.versions } : {}),
+                        ...(Object.keys(skipCanonical.reasons).length > 0 ? { canonicalReasons: skipCanonical.reasons } : {}),
+                    }
                 }
 
                 await archiveCurrentKV(tx, id, id)
 
                 const encryptedVal = encrypt(storedStr, PRIMARY_KEY)
                 // Device-authed pushes carry a token in x-sync-password; it must never become the stored account password.
-                const hashedPass = request.deviceAuth ? row.password : precomputedHashedPass
+                // An existing row keeps its verified scrypt hash (no re-salt churn per push).
+                const hashedPass = request.deviceAuth ? storedPassword : (precomputedHashedPass ?? storedPassword)
                 await tx.run(`
                     UPDATE kv_store
                     SET value = $1, password = $2, updated_at = $3, content_hash = $4, content_hint = $5
@@ -336,6 +723,13 @@ export function registerSyncRoutes(fastify) {
                 if (request.deviceAuth) {
                     reply.status(401);
                     return { error: 'Unauthorized: Password mismatch' }
+                }
+                // Race guard: the pre-tx existence check saw a row but the tx does not
+                // (account deleted mid-request). Never INSERT a null password hash —
+                // fail closed and let the client retry.
+                if (!precomputedHashedPass) {
+                    reply.status(409);
+                    return { error: 'Account changed during push; please retry' }
                 }
                 if (isRegistrationsClosed()) {
                     reply.status(403);
@@ -349,16 +743,24 @@ export function registerSyncRoutes(fastify) {
                 `, [id, encryptedVal, hashedPass, Date.now(), contentHash, clientHint])
             }
 
-            const apiKeys = data.apiKeys
             if (apiKeys && typeof apiKeys === 'object') {
-                await registerApiKeys(tx, id, apiKeys, Array.isArray(data.accounts) ? data.accounts : null)
+                await registerApiKeys(tx, id, apiKeys, pushedAccounts, lockedApiKeys ?? await readApiKeys(tx, id))
             }
 
             // Server-readable canonical addon lists: the Hydra inbound source for Hubs the
             // server can't otherwise read (Nuvio-only / local-only). Midnight-safe: the guard
             // no-ops when an account's addon list is unchanged, so re-syncs don't churn the row.
-            const canonicalAddons = data.canonicalAddons
+            const canonicalAddons = canonicalAddonsSource
             const canonicalWrites = []
+            // Per-hub receipts: the client advances its canonical merge base only
+            // for hubs the server confirmed it holds. Old clients ignore these.
+            // Rejection reasons in the response are deliberately generic; the
+            // specific cause stays in server logs and traces only.
+            const canonicalReceipts = {}
+            const canonicalReasons = {}
+            // sha256 of each confirmed hub's stored plaintext: the client records it
+            // as its base version so the next reconcile can skip unchanged hubs.
+            const canonicalVersions = {}
             if (canonicalAddons && typeof canonicalAddons === 'object') {
                 const now = Date.now()
                 const emptyCanonicalIds = new Set()
@@ -394,7 +796,9 @@ export function registerSyncRoutes(fastify) {
                                     if (Array.isArray(parsed) && parsed.length > 0) {
                                         const idx = canonicalWrites.findIndex(([aid]) => aid === accountId)
                                         if (idx >= 0) canonicalWrites.splice(idx, 1)
-                                        fastify.log.warn({ category: 'Sync' }, `Canonical shrink guard: kept ${parsed.length} stored addon(s) for account ${accountId} (push carried an empty list — likely unfolded external write).`)
+                                        canonicalReceipts[accountId] = 'rejected'
+                                        canonicalReasons[accountId] = 'not-applied'
+                                        fastify.log.warn({ category: 'Sync', fmt: 'sync.canonical_skip', acct: accountId, reason: 'empty-push' }, `Canonical shrink guard: kept ${parsed.length} stored addon(s) for account ${accountId} (push carried an empty list — likely unfolded external write).`)
                                     }
                                 } catch {}
                             }
@@ -412,26 +816,134 @@ export function registerSyncRoutes(fastify) {
                         : `INSERT OR IGNORE INTO account_canonical_addons (account_id, sync_user, updated_at) VALUES ${placeholders}`
                     await tx.run(sql, params)
                 }
-                for (const [accountId, addons] of canonicalWrites) {
-                    await writeEncryptedIfChanged(
-                        'account_canonical_addons',
-                        { sql: 'account_id = $1', params: [accountId] },
-                        'addon_list',
-                        JSON.stringify(addons),
-                        { alsoSet: { sync_user: id, updated_at: now }, runner: tx },
+                // Claim unowned legacy rows (sync_user '') for this push's hubs before
+                // the ownership check and write. One conditional statement resolves the
+                // legacy race on both databases: concurrent pushes serialize on the row,
+                // the loser's claim matches zero rows and the check below rejects the
+                // hub. Claiming also covers the identical-plaintext case, which the
+                // write helper would otherwise skip without taking ownership. Sorted ids
+                // keep concurrent claims locking rows in one order; steady state matches
+                // nothing and writes nothing.
+                const claimIds = canonicalRows.map(r => r[0]).sort()
+                // Sorted IN-list parameters do not make Postgres lock rows in that
+                // order, and chunk boundaries from a JS sort need not match the
+                // database collation. Lock every blank-owner row of this push in one
+                // database-ordered statement first; the chunked UPDATEs then only
+                // re-take locks this transaction already holds. SQLite has no FOR
+                // UPDATE and its single-writer tx queue already serializes claims.
+                if (db.type === 'postgres' && claimIds.length > 0) {
+                    await tx.query(
+                        `SELECT account_id FROM account_canonical_addons WHERE sync_user = '' AND account_id = ANY($1::text[]) ORDER BY account_id FOR UPDATE`,
+                        [claimIds],
                     )
+                }
+                for (let i = 0; i < claimIds.length; i += CANONICAL_CHUNK) {
+                    const ids = claimIds.slice(i, i + CANONICAL_CHUNK)
+                    const inList = ids.map((_, j) => `$${j + 2}`).join(', ')
+                    await tx.run(
+                        `UPDATE account_canonical_addons SET sync_user = $1 WHERE sync_user = '' AND account_id IN (${inList})`,
+                        [id, ...ids],
+                    )
+                }
+                const foreignIds = new Set()
+                for (let i = 0; i < canonicalRows.length; i += CANONICAL_CHUNK) {
+                    const ids = canonicalRows.slice(i, i + CANONICAL_CHUNK).map(r => r[0])
+                    const inList = ids.map((_, j) => `$${j + 2}`).join(', ')
+                    const others = await tx.query(
+                        `SELECT account_id FROM account_canonical_addons WHERE sync_user NOT IN ($1, '') AND account_id IN (${inList})`,
+                        [id, ...ids],
+                    )
+                    for (const r of others) foreignIds.add(r.account_id)
+                }
+                for (let i = canonicalWrites.length - 1; i >= 0; i--) {
+                    if (!foreignIds.has(canonicalWrites[i][0])) continue
+                    canonicalReceipts[canonicalWrites[i][0]] = 'rejected'
+                    canonicalReasons[canonicalWrites[i][0]] = 'not-applied'
+                    fastify.log.warn({ category: 'Sync', fmt: 'sync.canonical_skip', acct: canonicalWrites[i][0], reason: 'other-workspace' }, `Canonical write skipped: account ${maskContext(canonicalWrites[i][0])} belongs to another workspace.`)
+                    canonicalWrites.splice(i, 1)
+                }
+                const storedCanonical = new Map()
+                for (let i = 0; i < canonicalWrites.length; i += CANONICAL_CHUNK) {
+                    const ids = canonicalWrites.slice(i, i + CANONICAL_CHUNK).map(([accountId]) => accountId)
+                    if (ids.length === 0) continue
+                    const inList = ids.map((_, j) => `$${j + 2}`).join(', ')
+                    const lock = db.type === 'postgres' ? ' FOR UPDATE' : ''
+                    const rows = await tx.query(
+                        `SELECT account_id, addon_list FROM account_canonical_addons WHERE sync_user = $1 AND account_id IN (${inList})${lock}`,
+                        [id, ...ids],
+                    )
+                    for (const row of rows) storedCanonical.set(row.account_id, row.addon_list)
+                }
+                for (const [accountId, addons] of canonicalWrites) {
+                    const stored = JSON.stringify(addons)
+                    const currentEncrypted = storedCanonical.get(accountId)
+                    let currentPlaintext = null
+                    if (currentEncrypted) {
+                        try { currentPlaintext = decrypt(currentEncrypted, FALLBACK_KEYS) } catch {}
+                    }
+                    if (currentPlaintext === stored) {
+                        canonicalReceipts[accountId] = 'unchanged'
+                        canonicalVersions[accountId] = crypto.createHash('sha256').update(stored).digest('hex')
+                        continue
+                    }
+                    const result = await tx.run(
+                        'UPDATE account_canonical_addons SET addon_list = $1, sync_user = $2, updated_at = $3 WHERE account_id = $4 AND sync_user = $5',
+                        [encrypt(stored, PRIMARY_KEY), id, now, accountId, id],
+                    )
+                    if ((result?.changes || 0) > 0) {
+                        canonicalReceipts[accountId] = 'applied'
+                        canonicalVersions[accountId] = crypto.createHash('sha256').update(stored).digest('hex')
+                    } else {
+                        canonicalReceipts[accountId] = 'rejected'
+                        canonicalReasons[accountId] = 'not-applied'
+                        fastify.log.warn({ category: 'Sync', fmt: 'sync.canonical_skip', acct: accountId, reason: 'not-matched' }, `Canonical write matched no row for ${maskContext(accountId)}; the hub changed ownership during this push.`)
+                    }
                 }
             }
 
-            invalidateCachedAuth('sync:' + id)
+            invalidateSyncResponseCache(id)
+            // A successful push does NOT change the account password (it stores the
+            // same verified value), so the 60s password cache stays valid — exactly
+            // like the no-op/conflict early returns above. Restore and delete keep
+            // their invalidations because they swap or remove the password.
             for (const [accountId] of canonicalWrites) {
                 invalidateCanonicalAddons(accountId, id)
             }
             trace('syncRoute', 'push.success', { accountId: id, bytes: storedStr.length, timing: Date.now() - postStart })
-            return { success: true, syncedAt: serverTime, contentHash, serverStremioCredentialedAccounts }
+            return {
+                success: true,
+                syncedAt: serverTime,
+                contentHash,
+                serverStremioCredentialedAccounts,
+                canonical: canonicalReceipts,
+                ...canonicalV2Ack,
+                ...(Object.keys(canonicalVersions).length > 0 ? { canonicalVersions } : {}),
+                ...(Object.keys(canonicalReasons).length > 0 ? { canonicalReasons } : {}),
+            }
         })
+        // The ordered legacy-row pre-lock removes the known lock-order inversion, but
+        // Postgres can still deadlock the push tx on another statement pair. db.tx
+        // rolls the whole transaction back on deadlock, so one bounded re-run of the
+        // identical envelope is safe (auth caches and reply status are idempotent).
+        // Deadlock SQLSTATE only: at the default READ COMMITTED there is no
+        // serialization-failure path, and SQLite cannot deadlock (single-writer queue).
+        let pushOutcome
+        try {
+            pushOutcome = await runPushTx()
         } catch (err) {
-            fastify.log.error({ category: 'Sync' }, `POST /api/sync error: ${err.message}`)
+            if (db.type !== 'postgres' || err?.code !== '40P01') throw err
+            fastify.log.warn({ category: 'Sync', fmt: 'sync.push_deadlock', acct: id, retry: '2/2' }, `[${maskContext(id)}] Push transaction deadlocked on PostgreSQL; retrying once.`)
+            trace('syncRoute', 'push.deadlock_retry', { accountId: id })
+            pushOutcome = await runPushTx()
+        }
+        // Bounded WAL checkpoint after a real write only (skip/conflict return inside the
+        // tx): an archive plus rewrite moves roughly twice the envelope into the WAL.
+        if (db.type === 'sqlite' && pushOutcome?.success && !pushOutcome.skipped && !pushOutcome.conflict) {
+            noteSyncWrite(storedStr.length * 2)
+        }
+        return pushOutcome
+        } catch (err) {
+            fastify.log.error({ category: 'Sync', fmt: 'sync.error', op: 'push', acct: request.params?.id ?? null, err }, `POST /api/sync error: ${err.message}`)
             trace('syncRoute', 'push.error', { accountId: request.params?.id, error: err.message, timing: Date.now() - postStart })
             reply.status(500)
             return { error: 'Internal sync error' }
@@ -441,6 +953,9 @@ export function registerSyncRoutes(fastify) {
     fastify.post('/api/sync/:id/restore', {
         config: { rateLimit: { max: 5, timeWindow: '1 minute' } }
     }, async (request, reply) => {
+        // Account state gate ahead of the archived-history read; outside the try below.
+        await assertAccountActive(request.params.id)
+        await assertWritablePrimary()
         const restoreStart = Date.now()
         const { id } = request.params
         const password = request.headers['x-sync-password']
@@ -458,22 +973,23 @@ export function registerSyncRoutes(fastify) {
                 return { error: 'Unauthorized: Invalid credentials' }
             }
 
-            const cachedPw = request.deviceAuth?.accountUuid === id ? null : getCachedAuth('sync:' + id)
+            const cachedPw = request.deviceAuth?.accountUuid === id ? null : getCachedAuth(passwordCacheKey(id))
             if (request.deviceAuth?.accountUuid !== id && !(cachedPw && timingSafeEqual(cachedPw, hashAuthPassword(password)))) {
                 const verified = await verifySyncPassword(password, row.password)
                 let authorized = verified === true
+                let upgradedHash = null
                 if (verified === null) {
                     const decryptedPassword = decrypt(row.password, FALLBACK_KEYS)
                     if (decryptedPassword && timingSafeEqual(decryptedPassword, password)) {
                         authorized = true
-                        await upgradeLegacyPasswordHash(db, id, password)
+                        upgradedHash = await upgradeLegacyPasswordHash(db, id, password)
                     }
                 }
                 if (!authorized) {
                     reply.status(401)
                     return { error: 'Unauthorized: Invalid credentials' }
                 }
-                setCachedAuth('sync:' + id, password)
+                setCachedAuth(passwordCacheKey(id), password, upgradedHash || row.password)
             }
 
             const result = await db.tx(async (tx) => {
@@ -483,14 +999,15 @@ export function registerSyncRoutes(fastify) {
                 )
                 if (!archived) return { restored: false }
 
-                await tx.run(
-                    `UPDATE kv_store SET value = $1, password = $2, updated_at = $3, content_hash = $4, content_hint = NULL WHERE key = $5`,
+                const restored = await tx.run(
+                    `UPDATE kv_store SET value = $1, password = $2, updated_at = $3, content_hash = $4, content_hint = NULL WHERE key = $5 AND password IS NOT NULL`,
                     [archived.value, archived.password, archived.updated_at, archived.content_hash, id]
                 )
-                return { restored: true }
+                return { restored: Boolean(restored?.changes) }
             })
 
-            invalidateCachedAuth('sync:' + id)
+            invalidateCachedAuth(passwordCacheKey(id))
+            if (result?.restored) invalidateSyncResponseCache(id)
             trace('syncRoute', 'restore.done', { accountId: id, restored: result?.restored, timing: Date.now() - restoreStart })
             if (!result?.restored) {
                 reply.status(404)
@@ -498,7 +1015,7 @@ export function registerSyncRoutes(fastify) {
             }
             return { success: true, restored: true }
         } catch (err) {
-            fastify.log.error({ category: 'Sync' }, `POST /api/sync/${id}/restore error: ${err.message}`)
+            fastify.log.error({ category: 'Sync', fmt: 'sync.error', op: 'restore', acct: id, err }, `POST /api/sync/${maskContext(id)}/restore error: ${err.message}`)
             trace('syncRoute', 'restore.error', { accountId: id, error: err.message, timing: Date.now() - restoreStart })
             reply.status(500)
             return { error: 'Internal restore error' }
@@ -508,16 +1025,19 @@ export function registerSyncRoutes(fastify) {
     fastify.delete('/api/sync/:id', {
         config: { rateLimit: { max: 10, timeWindow: '1 minute' } }
     }, async (request, reply) => {
+        // Account state gate ahead of the password read and cascade; outside the try below.
+        await assertAccountActive(request.params.id)
+        await assertWritablePrimary()
         const delStart = Date.now()
         try {
         const { id } = request.params
         const password = request.headers['x-sync-password']
         trace('syncRoute', 'delete.start', { accountId: id })
 
-        fastify.log.info({ category: 'Server' }, `Received DELETE request for ID: ${id}`)
+        fastify.log.info({ category: 'Server' }, `Received DELETE request for ID: ${maskContext(id)}`)
 
         if (!id || !password) {
-            fastify.log.warn({ category: 'Server' }, `DELETE failed: Missing header for ID ${id}`)
+            fastify.log.warn({ category: 'Server' }, `DELETE failed: Missing header for ID ${maskContext(id)}`)
             trace('syncRoute', 'delete.error', { accountId: id, error: 'missing-credentials' })
             reply.status(400);
             return { error: 'Missing ID or Password header' }
@@ -526,13 +1046,13 @@ export function registerSyncRoutes(fastify) {
         const row = await db.get('SELECT password FROM kv_store WHERE key = $1', [id])
 
         if (!row) {
-            fastify.log.warn({ category: 'Server' }, `DELETE failed: ID ${id} not found`)
+            fastify.log.warn({ category: 'Server' }, `DELETE failed: ID ${maskContext(id)} not found`)
             trace('syncRoute', 'delete.error', { accountId: id, error: 'not-found' })
             reply.status(401);
             return { error: 'Unauthorized: Invalid credentials' }
         }
 
-        const cachedPw = request.deviceAuth?.accountUuid === id ? null : getCachedAuth('sync:' + id)
+        const cachedPw = request.deviceAuth?.accountUuid === id ? null : getCachedAuth(passwordCacheKey(id))
         if (cachedPw && timingSafeEqual(cachedPw, hashAuthPassword(password))) {
         } else if (request.deviceAuth?.accountUuid !== id) {
             const verified = await verifySyncPassword(password, row.password)
@@ -542,16 +1062,32 @@ export function registerSyncRoutes(fastify) {
                 authorized = !!decryptedPassword && timingSafeEqual(decryptedPassword, password)
             }
             if (!authorized) {
-                fastify.log.warn({ category: 'Server' }, `DELETE failed: Password mismatch for ID ${id}`)
+                fastify.log.warn({ category: 'Server' }, `DELETE failed: Password mismatch for ID ${maskContext(id)}`)
                 trace('syncRoute', 'delete.error', { accountId: id, error: 'password-mismatch' })
                 reply.status(401);
                 return { error: 'Unauthorized: Invalid credentials' }
             }
-            setCachedAuth('sync:' + id, password)
+            setCachedAuth(passwordCacheKey(id), password, row.password)
         }
 
-        fastify.log.info({ category: 'Server' }, `Deleting all data for sync user: ${id}`)
-        await db.tx(async (tx) => {
+        fastify.log.info({ category: 'Server' }, `Deleting all data for sync user: ${maskContext(id)}`)
+        const privateCachePrefixes = metadataCache.invalidateOwner(id)
+        let deletedRuleIds = []
+        const deleted = await db.tx(async (tx) => {
+            const lock = db.type === 'postgres' ? ' FOR UPDATE' : ''
+            const locked = await tx.get(`SELECT key, password FROM kv_store WHERE key = $1${lock}`, [id])
+            if (!locked || locked.password == null) return false
+            for (const prefix of privateCachePrefixes) {
+                await tx.run('DELETE FROM metadata_cache WHERE substr(key, 1, length($1)) = $2', [prefix, prefix])
+            }
+            await tx.run('DELETE FROM metadata_keys WHERE user_id = $1', [id])
+            await tx.run('DELETE FROM stremio_catalog WHERE user_id = $1', [id])
+            await tx.run('DELETE FROM catalog_configs WHERE sync_user = $1', [id])
+            await tx.run('DELETE FROM watchlist_items WHERE sync_user = $1', [id])
+            await tx.run('DELETE FROM recommendation_cache WHERE sync_user = $1', [id])
+            await tx.run('DELETE FROM discovery_prefs WHERE sync_user = $1', [id])
+            await tx.run('DELETE FROM commands WHERE sync_user = $1', [id])
+            await tx.run('DELETE FROM account_server_tombstones WHERE sync_user = $1', [id])
             await tx.run('DELETE FROM activity_events WHERE sync_user = $1', [id])
             await tx.run('DELETE FROM activity_snapshots WHERE sync_user = $1', [id])
             await tx.run('DELETE FROM account_canonical_addons WHERE sync_user = $1', [id])
@@ -561,13 +1097,34 @@ export function registerSyncRoutes(fastify) {
             // still authenticate to /hydra/* for the now-deleted user.
             await tx.run('DELETE FROM account_api_keys WHERE sync_user = $1', [id])
             await tx.run('DELETE FROM hydra_subscribers WHERE sync_user = $1', [id])
-            await tx.run('DELETE FROM autopilot_rule_stats WHERE rule_id IN (SELECT id FROM autopilot_rules WHERE owner_sync_user = $1)', [id])
-            await tx.run('DELETE FROM failover_history WHERE rule_id IN (SELECT id FROM autopilot_rules WHERE owner_sync_user = $1)', [id])
-            await tx.run('DELETE FROM autopilot_rules WHERE owner_sync_user = $1', [id])
+            await tx.run('DELETE FROM account_addon_actions WHERE sync_user = $1', [id])
+            deletedRuleIds = await tx.query('DELETE FROM autopilot_rules WHERE owner_sync_user = $1 RETURNING id, updated_at', [id])
+            for (let offset = 0; offset < deletedRuleIds.length; offset += 500) {
+                const ids = deletedRuleIds.slice(offset, offset + 500).map(row => row.id)
+                const placeholders = ids.map((_, i) => `$${i + 1}`).join(',')
+                await tx.run(`DELETE FROM autopilot_rule_stats WHERE rule_id IN (${placeholders})`, ids)
+                await tx.run(`DELETE FROM failover_history WHERE rule_id IN (${placeholders})`, ids)
+            }
+            await tx.run('DELETE FROM account_admin_state WHERE sync_user = $1', [id])
+            await tx.run('DELETE FROM account_notices WHERE sync_user = $1', [id])
             await tx.run('DELETE FROM kv_store WHERE key = $1', [id])
             await tx.run('DELETE FROM kv_store_history WHERE key = $1', [id])
+            await tx.run('DELETE FROM kv_store WHERE key = $1 AND password IS NULL', [globalWebhookKey(id)])
+            return true
         })
-        invalidateCachedAuth('sync:' + id)
+        if (!deleted) {
+            trace('syncRoute', 'delete.error', { accountId: id, error: 'not-a-workspace' })
+            reply.status(401);
+            return { error: 'Unauthorized: Invalid credentials' }
+        }
+        autopilotEngine?.()?.retireRuleCaches?.(deletedRuleIds)
+        metadataCache.invalidateOwner(id)
+        invalidateCachedAuth(passwordCacheKey(id))
+        invalidateUserKeys(id)
+        invalidateCanonicalForOwner(id)
+        invalidateSyncResponseCache(id)
+        // The cascade cleared any admin state and notices for the user; pick that up now.
+        await refreshAccountAdminState().catch(() => {})
         const { invalidateConnectionCache } = await import('../providers/reconciler.js')
         invalidateConnectionCache(id)
         trace('syncRoute', 'delete.success', { accountId: id, timing: Date.now() - delStart })

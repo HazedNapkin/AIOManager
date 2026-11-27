@@ -4,10 +4,13 @@ import { getConnectionStates } from '@/api/connection'
 import type { Connection, ConnectionStatus } from '@/types/connection'
 import { isAddonConnection } from '@/types/connection'
 import type { Account } from '@/types/account'
+import type { PictureRowState } from '@/lib/connection-pictures/types'
+import { applyConnectionPictureState } from '@/lib/connection-pictures/sync-merge'
 import { toast } from '@/hooks/use-toast'
 import { triggerSync } from '@/lib/sync-trigger'
 import { canApplyMediaReadFailure, type MediaReadSession } from '@/lib/jellyfin/connection-health'
 import { stremioAuthKeyMirrorAfterRemoval, stremioConnectionsOf } from '@/lib/connection-identity'
+import { acknowledgeConnectionRestores, addConnectionRemovals, PERMANENT_CONNECTION_REMOVAL } from '@/lib/connection-removals'
 import { noteStremioCanonicalRepoint, noteStremioLoginsRemoved } from '@/lib/stremio-repoint'
 
 /**
@@ -55,12 +58,20 @@ interface ConnectionStore {
     isSyncing: string | null
 
     addConnection: (accountId: string, connection: Omit<Connection, 'id' | 'lastSync' | 'lastKnownAddonCount' | 'consecutiveFailures'>, options?: { assertCurrent?: () => void }) => Promise<void>
-    removeConnection: (accountId: string, connectionId: string) => Promise<void>
+    removeConnection: (accountId: string, connectionId: string, options?: ConnectionRemovalOptions) => Promise<void>
     updateConnection: (accountId: string, connectionId: string, updates: Partial<Connection>, mediaReadSession?: MediaReadSession) => Promise<void>
     setPrimaryConnection: (accountId: string, connectionId: string) => Promise<void>
     toggleConnection: (accountId: string, connectionId: string) => Promise<void>
     syncConnections: (accountId: string) => Promise<void>
     refreshConnectionStates: (accountId: string) => Promise<void>
+    /** Persists one connection-picture row's state (followsDefault flips, lastWritten markers, locks). */
+    setConnectionPictureState: (accountId: string, rowId: string, state: PictureRowState | null) => Promise<void>
+}
+
+// Acknowledgement that the Autopilot rules left login-less by this removal were
+// disposed server-first. Verified against the live rule store, never trusted.
+export interface ConnectionRemovalOptions {
+    autopilotRules?: 'paused' | 'deleted'
 }
 
 const safeUUID = () => {
@@ -70,6 +81,193 @@ const safeUUID = () => {
             return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16)
         })
     }
+}
+
+// Incarnation token of a connection (SOL-R1-BETA-04): every add of a connection id
+// starts a fresh generation. Its server rules and credentials carry it, so a delayed
+// cleanup of a removed incarnation never claims a re-added incarnation's rows.
+const newConnectionGeneration = () => safeUUID()
+
+// Connections switched off before the server stored the flag. Migration only fills a flag
+// the server never had, so a stale device can never undo a newer toggle. A connection
+// counts as reported only after the server confirms it; failed reports stay retryable with
+// backoff, and the report re-runs once authentication is ready, so a startup blip cannot
+// leave the flag missing for the whole session.
+const reportedDisabled = new Set<string>()
+const migrationsInFlight = new Set<string>()
+let migrationFailures = 0
+async function reportDisabledNativeConnections() {
+    const { useSyncStore } = await import('./syncStore')
+    const syncState = useSyncStore.getState()
+    if (!syncState.auth?.isAuthenticated) {
+        scheduleDisabledReport(5000) // retry at the authenticated session boundary
+        return
+    }
+    const context = await nativeToggleContext()
+    if (!context) return
+    let failed = false
+    let cancelled = false
+    const pending: Array<Promise<void>> = []
+    for (const account of useAccountStore.getState().accounts) {
+        for (const c of account.connections || []) {
+            if (c.enabled !== false || c.platform !== 'nuvio') continue
+            const key = `${context.scope}|${account.id}|${c.id}|${c.generation || ''}`
+            if (reportedDisabled.has(key) || migrationsInFlight.has(key)) continue
+            migrationsInFlight.add(key)
+            const platform = c.platform
+            const report = import('@/api/hydra-providers')
+                .then(async ({ setConnectionCredentialEnabled }) => {
+                    // Never send a stale device's report into a replacement session,
+                    // workspace or connection incarnation: rechecked after the import,
+                    // with the request bound to the captured context.
+                    if (!contextCurrent(context) || !nativeGenerationCurrent(account.id, c.id, c.generation)) return false
+                    await setConnectionCredentialEnabled(account.id, c.id, platform, false, { migrate: true, context })
+                    return true
+                })
+                .then((sent) => { if (sent) reportedDisabled.add(key); else cancelled = true })
+                .catch(() => { failed = true })
+            pending.push(report)
+            report.finally(() => { migrationsInFlight.delete(key) })
+        }
+    }
+    if (!pending.length) return
+    await Promise.all(pending)
+    if (failed) {
+        migrationFailures += 1
+        scheduleDisabledReport(Math.min(60000, 2000 * 2 ** Math.min(migrationFailures, 5)))
+    } else {
+        migrationFailures = 0
+        if (cancelled) scheduleDisabledReport()
+    }
+}
+let reportTimer: ReturnType<typeof setTimeout> | null = null
+function scheduleDisabledReport(delay = 2000) {
+    if (reportTimer) return
+    reportTimer = setTimeout(() => { reportTimer = null; reportDisabledNativeConnections().catch(() => {}) }, delay)
+}
+useAccountStore.subscribe((state, prev) => { if (state.accounts !== prev.accounts) scheduleDisabledReport() })
+scheduleDisabledReport()
+
+// The context a toggle or migration was made in (server URL, workspace, signed-in state):
+// pending work must never land in — or publish into — a replacement context. The module is
+// primed at load so the identity can also be read synchronously at the exact moment work is
+// queued or published; an await-only read could observe a replacement identity instead.
+// Sessions are also counted: every sign-out/sign-in or server/workspace switch starts a new
+// incarnation, so logging out and back in as the same user still retires pending work that
+// an unchanged scope string could not tell apart.
+interface NativeToggleContext {
+    scope: string
+    incarnation: number
+    serverUrl: string
+    auth: { id: string; password: string; isAuthenticated?: boolean }
+}
+
+let syncStoreModule: typeof import('./syncStore') | null = null
+let sessionIncarnation = 0
+function primeSyncStoreModule(m: typeof import('./syncStore')) {
+    if (syncStoreModule) return
+    syncStoreModule = m
+    m.useSyncStore.subscribe((state, prev) => {
+        if (toggleScopeOf(state.serverUrl, state.auth) !== toggleScopeOf(prev.serverUrl, prev.auth)) sessionIncarnation += 1
+    })
+}
+import('./syncStore').then(primeSyncStoreModule).catch(() => {})
+
+function toggleScopeOf(serverUrl: string, auth: { id?: string; isAuthenticated?: boolean } | null | undefined): string {
+    return `${serverUrl || ''}|${auth?.id || ''}|${auth?.isAuthenticated ? '1' : '0'}`
+}
+
+function currentToggleContext(): NativeToggleContext | null {
+    if (!syncStoreModule) return null
+    const { serverUrl, auth } = syncStoreModule.useSyncStore.getState()
+    return { scope: toggleScopeOf(serverUrl, auth), incarnation: sessionIncarnation, serverUrl, auth }
+}
+
+async function nativeToggleContext(): Promise<NativeToggleContext | null> {
+    if (!syncStoreModule) primeSyncStoreModule(await import('./syncStore'))
+    return currentToggleContext()
+}
+
+// Synchronous fence: pending work may only continue while the very same scope is still
+// current in the very same session incarnation.
+function contextCurrent(context: NativeToggleContext): boolean {
+    const now = currentToggleContext()
+    return now !== null && now.incarnation === context.incarnation && now.scope === context.scope
+}
+
+// A queued request may only act on the connection incarnation it was made for; a removal
+// or re-add of the same id retires it, and a missing connection is never current.
+function nativeGenerationCurrent(accountId: string, connectionId: string, generation?: string) {
+    const conn = useAccountStore.getState().accounts.find(a => a.id === accountId)?.connections?.find(c => c.id === connectionId)
+    if (!conn) return false
+    return (conn.generation || '') === (generation || '')
+}
+
+// Toggles go to the server one at a time per connection, each carrying the server-owned
+// revision the client last saw. The server refuses a stale revision and answers with its
+// current state, which is adopted here — no device clock is involved, so a skewed clock
+// can never wedge a connection.
+const toggleChains = new Map<string, Promise<void>>()
+const nativeEnabledRev = new Map<string, number>()
+// Latest queued intent per connection: only that connection's own newer toggle may
+// suppress reconciling its response, never an unrelated connection's timestamp.
+const nativeToggleIntent = new Map<string, number>()
+function sendNativeEnabled(accountId: string, connectionId: string, platform: 'nuvio', enabled: boolean, generation?: string) {
+    const key = `${accountId}|${connectionId}`
+    const seq = (nativeToggleIntent.get(key) || 0) + 1
+    nativeToggleIntent.set(key, seq)
+    // The immutable context this request was made in, captured synchronously at enqueue
+    // — server, workspace, signed-in identity and session incarnation; the revision and
+    // intent bookkeeping travels inside it. Without a synchronous snapshot the toggle is
+    // dropped: it must never be captured later against a replacement identity.
+    const context = currentToggleContext()
+    const next = (toggleChains.get(key) || Promise.resolve()).then(async () => {
+        // Dropped, never redirected: a queued toggle must not reach the replacement
+        // session, server, workspace or a re-added connection incarnation.
+        if (!context || !contextCurrent(context) || !nativeGenerationCurrent(accountId, connectionId, generation)) return
+        const { setConnectionCredentialEnabled } = await import('@/api/hydra-providers')
+        // The dynamic import is an await: recheck before anything is sent.
+        if (!contextCurrent(context) || !nativeGenerationCurrent(accountId, connectionId, generation)) return
+        const revKey = `${context.scope}|${context.incarnation}|${key}`
+        // Every toggle participates in revision ordering, including the first one in
+        // this runtime: a never-seen revision is sent as 0, which the server compares
+        // like any other, so a newer change from another device wins instead of being
+        // overwritten. Both attempts below reuse this same expected revision — never a
+        // newer one — so a delayed retry can never replay this device's old intent
+        // over another device's confirmed newer state.
+        const options = { knownRev: nativeEnabledRev.get(revKey) ?? 0, context }
+        let result
+        try {
+            result = await setConnectionCredentialEnabled(accountId, connectionId, platform, enabled, options)
+        } catch {
+            // A retry is still the original request: it may only run while the very
+            // same context — session incarnation included — and the same connection
+            // incarnation are current, never in a replacement.
+            if (!contextCurrent(context) || !nativeGenerationCurrent(accountId, connectionId, generation)) return
+            result = await setConnectionCredentialEnabled(accountId, connectionId, platform, enabled, options)
+        }
+        // Never publish a late response into a replacement context or incarnation.
+        if (!contextCurrent(context) || !nativeGenerationCurrent(accountId, connectionId, generation)) return
+        if (typeof result.enabledRev === 'number') nativeEnabledRev.set(revKey, result.enabledRev)
+        // A newer toggle from another device won on the server: show that state here too.
+        if (result.applied === false && typeof result.enabled === 'boolean' && result.enabled !== enabled && nativeToggleIntent.get(key) === seq) {
+            const serverEnabled = result.enabled
+            await updateAccount(accountId, account => {
+                // Rechecked inside the account mutex: a replacement context or a
+                // re-added incarnation never adopts this late response.
+                if (!contextCurrent(context) || !nativeGenerationCurrent(accountId, connectionId, generation)) return account
+                return {
+                    ...account,
+                    connections: (account.connections || []).map(c => c.id === connectionId && c.enabled !== serverEnabled ? { ...c, enabled: serverEnabled } : c),
+                }
+            })
+        }
+    }).catch(() => {
+        toast({ variant: 'destructive', title: 'The server did not save this change', description: 'Autopilot may keep updating this connection. Toggle it again to retry.' })
+    })
+    toggleChains.set(key, next)
+    next.finally(() => { if (toggleChains.get(key) === next) toggleChains.delete(key) })
+    return next
 }
 
 async function updateAccount(accountId: string, updater: (account: Account) => Account, assertCurrent?: () => void) {
@@ -107,6 +305,9 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
         }
         const connection: Connection = {
             id: safeUUID(),
+            // Incarnation token (SOL-R1-BETA-04): every add of a connection id starts a
+            // fresh generation, carried on its server rules and credentials.
+            generation: newConnectionGeneration(),
             platform: partial.platform,
             connectionType: partial.connectionType || partial.driverType || 'native',
             enabled: partial.enabled ?? true,
@@ -132,13 +333,41 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
                 authHeader: connection.driverConfig.authHeader,
                 enabled: connection.enabled,
             }
-            storeConnectionCredential(accountId, connection.id, bundle, 'hydra').catch(() => {
-                toast({ variant: 'destructive', title: 'Connection credential save failed', description: 'The connection will work until page reload.' })
+            storeConnectionCredential(accountId, connection.id, bundle, 'hydra', connection.generation).catch(() => {
+                toast({ variant: 'destructive', title: 'Connection credential save failed', description: 'The connection will work until page reload.', href: `/account/${encodeURIComponent(accountId)}` })
             })
         }
 
-        if (connection.platform === 'nuvio' && connection.credentials?.accessToken) {
+        // Server-custody platforms: every later token fetch for these goes through the
+        // server, so a sign-in whose credential never reached it 404s on each sync. The
+        // save is retried once; a second failure is surfaced honestly and the connection
+        // is left in the sign-in-required state ('expired' + lastError) the app renders
+        // for expired sessions.
+        let serverCredentialSaveFailed = false
+        const storeServerCredentialWithRetry = async (bundle: Record<string, unknown>, credentialType: 'nuvio') => {
+            const label = 'Nuvio'
             const { storeConnectionCredential } = await import('@/api/hydra-providers')
+            try {
+                await storeConnectionCredential(accountId, connection.id, bundle, credentialType, connection.generation)
+            } catch {
+                try {
+                    await storeConnectionCredential(accountId, connection.id, bundle, credentialType, connection.generation)
+                } catch (retryErr) {
+                    serverCredentialSaveFailed = true
+                    connection.status = 'expired'
+                    connection.lastError = `${label} sign-in was not stored on the server. Sign in again to sync this connection.`
+                    connection.lastErrorAt = Date.now()
+                    toast({
+                        variant: 'destructive',
+                        title: `${label} sign-in was not saved on the server`,
+                        description: `${retryErr instanceof Error ? retryErr.message : 'Unknown error'} Sign in again from this connection so it can sync.`,
+                        href: `/account/${encodeURIComponent(accountId)}`,
+                    })
+                }
+            }
+        }
+
+        if (connection.platform === 'nuvio' && connection.credentials?.accessToken) {
             const bundle = {
                 accessToken: connection.credentials.accessToken,
                 refreshToken: connection.credentials.refreshToken,
@@ -147,24 +376,7 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
                 baseUrl: connection.credentials?.baseUrl || null,
                 publishableKey: connection.credentials?.publishableKey || null,
             }
-            await storeConnectionCredential(accountId, connection.id, bundle, 'nuvio').catch(() => {
-                toast({ variant: 'destructive', title: 'Connection credential save failed', description: 'The connection will work until page reload.' })
-            })
-        }
-
-        if (connection.platform === 'realstream' && connection.credentials?.accessToken) {
-            const { storeConnectionCredential } = await import('@/api/hydra-providers')
-            const bundle = {
-                accessToken: connection.credentials.accessToken,
-                userId: connection.credentials.userId || null,
-                expiresAt: connection.credentials.expiresAt,
-                baseUrl: connection.credentials.baseUrl || null,
-                email: connection.credentials.email || null,
-                password: connection.credentials.password || null,
-            }
-            await storeConnectionCredential(accountId, connection.id, bundle, 'realstream').catch(() => {
-                toast({ variant: 'destructive', title: 'Connection credential save failed', description: 'The connection will work until page reload.' })
-            })
+            await storeServerCredentialWithRetry(bundle, 'nuvio')
         }
 
         if (connection.platform === 'stremio' && connection.credentials?.authKey) {
@@ -173,6 +385,11 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
             // old history) before this login's first credential sync.
             const { convertPendingLoginsRemovedToRepoint } = await import('@/lib/stremio-repoint')
             convertPendingLoginsRemovedToRepoint(accountId)
+            // Likewise a queued last-login credential cleanup is dropped before this login registers.
+            try {
+                const { cancelPendingStremioCredentialCleanup } = await import('@/lib/account-server-cleanup')
+                await cancelPendingStremioCredentialCleanup(accountId)
+            } catch { /* the drain also skips accounts that have a Stremio login */ }
         }
 
         await updateAccount(accountId, account => {
@@ -183,6 +400,9 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
             return {
                 ...account,
                 connections: [...(account.connections || []), connection],
+                // A deliberate re-add acknowledges any removal marker for this id (an
+                // acknowledgement, not a local erase: it must survive the next sync).
+                ...acknowledgeConnectionRestores(account, [connection.id]),
                 primaryConnectionId: account.primaryConnectionId || (isAddonConnection(connection) ? connection.id : undefined),
             }
         }, options?.assertCurrent)
@@ -193,7 +413,7 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
             throw new Error('This account no longer exists. Reload and add the media connection again.')
         }
 
-        toast({ title: `${connection.platform} connection added` })
+        if (!serverCredentialSaveFailed) toast({ title: `${connection.platform} connection added` })
 
         // Structural connection changes belong in the encrypted sync envelope. Media
         // connections never enter the addon reconciliation below (isAddonConnection).
@@ -201,22 +421,57 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
 
         if (connection.enabled && isAddonConnection(connection)) {
             import('./accountStore').then(({ useAccountStore }) => {
-                useAccountStore.getState().syncAccount(accountId).catch(() => {})
+                useAccountStore.getState().syncAccount(accountId, false, 'user').catch(() => {})
             })
         }
     },
 
-    removeConnection: async (accountId, connectionId) => {
+    removeConnection: async (accountId, connectionId, options) => {
         const { accounts } = useAccountStore.getState()
         const account = accounts.find(a => a.id === accountId)
         const conn = account?.connections?.find(c => c.id === connectionId)
-        // Stremio removals delete the per-connection server row too (the canonical
-        // account-level row has no connection id, so it is never caught by this delete —
-        // the next credentials sync re-points it at the surviving canonical login).
+        // Autopilot prerequisite: removing the LAST Stremio login strands the rules that
+        // run on it. The removal flow pauses or deletes them server-first and acknowledges
+        // via options; any other caller fails loudly here instead of bypassing silently.
+        // The acknowledgement is verified against the live rule store, not trusted.
+        if (conn?.platform === 'stremio' || connectionId === `${accountId}:stremio`) {
+            const { isLastStremioLoginRemoval, findDependentRules } = await import('@/lib/rule-removal')
+            if (isLastStremioLoginRemoval(account, connectionId)) {
+                const { useFailoverStore } = await import('./failoverStore')
+                const dependent = findDependentRules(useFailoverStore.getState().rules, accountId, connectionId, account)
+                if (dependent.length > 0) {
+                    const disposition = options?.autopilotRules
+                    if (!disposition) {
+                        throw new Error('Autopilot rules still use this login. Pause or delete them before removing it.')
+                    }
+                    if (disposition === 'paused' && dependent.some(r => r.isActive !== false)) {
+                        throw new Error('Autopilot rules still use this login. Pause them before removing it.')
+                    }
+                    if (disposition === 'deleted' && dependent.some(r => useFailoverStore.getState().rules.some(x => x.id === r.id))) {
+                        throw new Error('Autopilot rules still use this login. Delete them before removing it.')
+                    }
+                }
+            }
+        }
+        // Connection removal is one server-side operation: the Autopilot rules bound to
+        // this connection (stored addon_list and priority chain included), their stats
+        // and history, and its credential rows all go together, or the failure queues a
+        // retry. The canonical account-level Stremio row has no connection id: the next
+        // credentials sync re-points it at a surviving login, and the last login's
+        // removal deletes it below.
+        const removedGeneration = conn?.generation
         if (conn?.platform !== 'jellyfin' && (conn?.connectionType === 'hydra-outbound' || conn?.platform === 'nuvio' || conn?.platform === 'realstream' || conn?.platform === 'stremio')) {
-            import('@/api/hydra-providers').then(({ deleteConnectionCredential }) => {
-                deleteConnectionCredential(accountId, connectionId).catch(() => {})
-            })
+            import('@/api/hydra-providers')
+                .then(({ deleteConnectionServerState }) => {
+                    // Extra dispatch guard: a same-id re-add with a fresh incarnation
+                    // re-owns the server rows, so the cleanup only leaves while the live
+                    // connection is still the removed incarnation or already gone.
+                    const live = useAccountStore.getState().accounts.find(a => a.id === accountId)?.connections?.find(c => c.id === connectionId)
+                    if (live && live.generation !== removedGeneration) return
+                    return deleteConnectionServerState(accountId, connectionId, removedGeneration)
+                })
+                .catch(() => import('@/lib/account-server-cleanup').then(m => m.queuePendingConnectionServerCleanup(accountId, connectionId, Date.now(), removedGeneration)))
+                .catch(() => {})
         }
         const { invalidateConnectionCache } = await import('@/lib/connection-discovery')
         invalidateConnectionCache(connectionId)
@@ -243,6 +498,10 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
                 ...account,
                 connections,
                 primaryConnectionId,
+                // Removal marker: the version outranks any earlier acknowledgement and
+                // survives sync merges, so a stale copy cannot merge this connection
+                // back (issue #89).
+                ...addConnectionRemovals(account, [connectionId], conn?.platform === 'realstream' ? PERMANENT_CONNECTION_REMOVAL : Date.now()),
                 // account.authKey is the legacy mirror of the CANONICAL Stremio login:
                 // unlinking a secondary login must not clear it, and unlinking the
                 // canonical one re-points it at the surviving canonical login instead
@@ -262,6 +521,22 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
                 ? connectionId
                 : stremioConnectionsOf(account?.connections || []).find(c => c.id === account?.primaryConnectionId)?.id ?? stremioConnectionsOf(account?.connections || [])[0]?.id
             applyStremioCanonicalTransition(accountId, demotedId, promotedId, loginsRemaining, removedCanonicalId)
+        }
+        if (isStremioRemoval && loginsRemaining === 0) {
+            const removedAt = Date.now()
+            import('@/api/hydra-providers')
+                .then(({ deleteStremioCredentials }) => deleteStremioCredentials(accountId, removedAt))
+                .catch(() => import('@/lib/account-server-cleanup').then(m => m.queuePendingStremioCredentialCleanup(accountId, removedAt)))
+                .catch(() => {})
+        }
+        // Rules bound to the removed connection cannot run without it, and their server
+        // rows went with the connection-state delete above. Retire the local copies too
+        // (a rule sync would otherwise re-create the server row), unless the caller
+        // disposed of them itself through the removal dialog's disposition.
+        if (!options?.autopilotRules) {
+            import('./failoverStore').then(({ useFailoverStore }) =>
+                useFailoverStore.getState().removeConnectionRules(accountId, connectionId)
+            ).catch(() => {})
         }
         if (conn) triggerSync()
     },
@@ -323,14 +598,17 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
                 authType: toggled.driverConfig.authType,
                 authHeader: toggled.driverConfig.authHeader,
                 enabled: toggled.enabled,
-            }, 'hydra').catch(() => {})
+            }, 'hydra', toggled.generation).catch(() => {})
+        }
+        if (toggled && toggled.platform === 'nuvio') {
+            sendNativeEnabled(accountId, connectionId, toggled.platform, toggled.enabled !== false, toggled.generation)
         }
         // The enabled flag is part of the encrypted envelope for every platform.
         if (toggled) triggerSync()
         if (wasEnabled === false && toggled && isAddonConnection(toggled)) {
             // Reconnecting is not an explicit reinstall of a deleted addon.
             import('./account/accountSync').then(({ scheduleSyncAccount }) => {
-                scheduleSyncAccount(accountId)
+                scheduleSyncAccount(accountId, false, 'user')
             })
             import('./account/accountAddonOps').then(({ pushToConnections }) => {
                 pushToConnections(accountId).catch(() => {})
@@ -344,10 +622,10 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
 
         try {
             const { useAccountStore } = await import('./accountStore')
-            await useAccountStore.getState().syncAccount(accountId, true)
+            await useAccountStore.getState().syncAccount(accountId, true, 'user')
             await get().refreshConnectionStates(accountId)
         } catch (err) {
-            toast({ title: 'Sync failed', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' })
+            toast({ title: 'Sync failed', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive', href: `/account/${encodeURIComponent(accountId)}` })
         } finally {
             set({ isSyncing: null })
         }
@@ -363,5 +641,17 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
                 },
             }))
         } catch {}
+    },
+
+    setConnectionPictureState: async (accountId, rowId, state) => {
+        await updateAccount(accountId, account => {
+            // CP-R3-002: the live path funnels through the bounded pure setter,
+            // which bumps the row revision and collapses a full avatar data URI
+            // to a digest so it can never ride the synced account blob.
+            return { ...account, connectionPictures: applyConnectionPictureState(account.connectionPictures, rowId, state) }
+        })
+        // Row state is part of the account blob: ride the normal sync queue so
+        // other devices see own-picture flips and last-written markers.
+        triggerSync()
     },
 }))

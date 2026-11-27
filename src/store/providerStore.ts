@@ -1,12 +1,34 @@
 import { create } from 'zustand'
-import { ProviderHealth, ProviderState } from '@/types/provider'
+import type { ProviderHealth, ProviderState } from '@/types/provider'
 import { useVaultStore } from './vaultStore'
 import localforage from 'localforage'
 import { ACCOUNT_CONTEXT_SYSTEM_CHECK } from '@/lib/account-contexts'
+import { getActiveWorkspaceId } from '@/lib/workspace-persistence'
 
 const PROVIDER_COOLDOWN = 12 * 60 * 60 * 1000 // debrid subscription expiry only moves day-to-day; 12h is plenty
+const ERROR_RETRY_MS = 30 * 60 * 1000
 const CACHE_KEY = 'aio_provider_health'
 const LAST_REFRESHED_KEY = 'aio_provider_lastRefreshed'
+
+// Hash, never the raw value: the fingerprint only has to prove THIS key text was
+// already checked, so a stale health entry cannot silence a rotated or re-entered key.
+const keyFingerprint = (key: { provider: string; value: string; customExpiry?: string | null }): string => {
+    const basis = `${key.provider}|${key.value}|${key.customExpiry ?? ''}`
+    let h = 0x811c9dc5
+    for (let i = 0; i < basis.length; i++) {
+        h ^= basis.charCodeAt(i)
+        h = Math.imul(h, 0x01000193) >>> 0
+    }
+    return `${h.toString(16)}:${basis.length}`
+}
+
+const providerNeedsCheck = (entry: ProviderHealth | undefined, fp: string): boolean => {
+    if (!entry || entry.fp !== fp) return true
+    if (entry.loading) return false
+    const age = Date.now() - (entry.lastChecked || 0)
+    if (entry.status === 'error') return age >= ERROR_RETRY_MS
+    return age >= PROVIDER_COOLDOWN
+}
 
 async function boundedAll<T>(tasks: (() => Promise<T>)[], limit: number): Promise<void> {
     let idx = 0
@@ -22,6 +44,75 @@ async function boundedAll<T>(tasks: (() => Promise<T>)[], limit: number): Promis
 const persistHealth = (health: Record<string, ProviderHealth>, lastRefreshed: number) => {
     localforage.setItem(CACHE_KEY, JSON.stringify(health)).catch(() => {})
     localforage.setItem(LAST_REFRESHED_KEY, String(lastRefreshed)).catch(() => {})
+}
+
+// Bulk refresh rows publish in ~150ms waves instead of one store update per row. Only the
+// newest check of a key in the workspace that started it may publish.
+type ProviderSet = (partial: (state: ProviderStore) => Partial<ProviderStore>) => void
+const BATCH_WAVE_MS = 150
+interface CheckTicket { id: string; seq: number; ws: string }
+let checkSeq = 0
+const latestCheck: Record<string, number> = {}
+let batchDepth = 0
+let pendingHealth: Record<string, { entry: ProviderHealth; ticket: CheckTicket }> | null = null
+let waveTimer: ReturnType<typeof setTimeout> | null = null
+
+const beginCheck = (id: string): CheckTicket => {
+    const seq = ++checkSeq
+    latestCheck[id] = seq
+    return { id, seq, ws: getActiveWorkspaceId() }
+}
+
+const ticketCurrent = (ticket: CheckTicket) =>
+    latestCheck[ticket.id] === ticket.seq && getActiveWorkspaceId() === ticket.ws
+
+const healthNow = (get: () => ProviderStore): Record<string, ProviderHealth> => {
+    if (!pendingHealth) return get().health
+    const merged = { ...get().health }
+    for (const [id, { entry }] of Object.entries(pendingHealth)) merged[id] = entry
+    return merged
+}
+
+const publishHealth = (set: ProviderSet, ticket: CheckTicket, entry: ProviderHealth, defer: boolean) => {
+    if (!ticketCurrent(ticket)) return
+    if (defer && batchDepth > 0) {
+        pendingHealth ??= {}
+        pendingHealth[ticket.id] = { entry, ticket }
+        if (waveTimer === null) {
+            waveTimer = setTimeout(() => {
+                waveTimer = null
+                drainHealth(set)
+            }, BATCH_WAVE_MS)
+        }
+        return
+    }
+    if (pendingHealth) delete pendingHealth[ticket.id]
+    set((state) => ({ health: { ...state.health, [ticket.id]: entry } }))
+}
+
+const drainHealth = (set: ProviderSet) => {
+    if (!pendingHealth) return
+    const pending = pendingHealth
+    pendingHealth = null
+    set((state) => {
+        const liveIds = new Set(useVaultStore.getState().keys.map((k) => k.id))
+        let health: Record<string, ProviderHealth> | null = null
+        for (const [id, { entry, ticket }] of Object.entries(pending)) {
+            if (!liveIds.has(id) || !ticketCurrent(ticket)) continue
+            health ??= { ...state.health }
+            health[id] = entry
+        }
+        return health ? { health } : {}
+    })
+}
+
+const flushHealth = (set: ProviderSet) => {
+    if (waveTimer !== null) {
+        clearTimeout(waveTimer)
+        waveTimer = null
+    }
+    if (batchDepth > 0 || !pendingHealth) return
+    drainHealth(set)
 }
 
 const loadCachedHealth = async (): Promise<{ health: Record<string, ProviderHealth>; lastRefreshed: number }> => {
@@ -46,12 +137,13 @@ interface ProviderStore extends ProviderState {
     hydrateAndRefresh: () => Promise<void>
     refreshAll: () => Promise<void>
     forceRefreshAll: () => Promise<void>
-    refreshProvider: (id: string) => Promise<void>
+    refreshProvider: (id: string, defer?: boolean, force?: boolean) => Promise<void>
 }
 
-const getDaysRemaining = (dateString: string | null) => {
-    if (!dateString) return 0
+export const getDaysRemaining = (dateString: string | null): number | null => {
+    if (!dateString) return null
     const expirationDate = new Date(dateString)
+    if (Number.isNaN(expirationDate.getTime())) return null
     const today = new Date()
     const timeDiff = expirationDate.getTime() - today.getTime()
     const days = Math.ceil(timeDiff / (1000 * 3600 * 24))
@@ -75,62 +167,52 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
         await get().refreshAll()
     },
 
-    refreshProvider: async (id: string) => {
+    refreshProvider: async (id: string, defer = false, force = false) => {
         const key = useVaultStore.getState().keys.find((k) => k.id === id)
         if (!key) return
+        const fp = keyFingerprint(key)
+        if (!force && !providerNeedsCheck(healthNow(get)[id], fp)) return
+        const ticket = beginCheck(id)
 
-        set((state) => ({
-            health: {
-                ...state.health,
-                [id]: {
-                    ...(state.health[id] || {
-                        id,
-                        name: key.name,
-                        provider: key.provider,
-                        status: 'none',
-                        daysRemaining: null,
-                        expiresAt: null,
-                        lastChecked: 0,
-                    }),
-                    loading: true,
-                },
-            },
-        }))
+        publishHealth(set, ticket, {
+            ...(healthNow(get)[id] || {
+                id,
+                name: key.name,
+                provider: key.provider,
+                status: 'none',
+                daysRemaining: null,
+                expiresAt: null,
+                lastChecked: 0,
+            }),
+            loading: true,
+        }, defer)
 
 
         if (key.provider === 'other') {
             if (key.customExpiry) {
                 const expiresAt = key.customExpiry
                 const daysRemaining = getDaysRemaining(expiresAt)
-                set((state) => ({
-                    health: {
-                        ...state.health,
-                        [id]: {
-                            ...state.health[id],
-                            status: daysRemaining > 0 ? 'active' : 'expired',
-                            daysRemaining,
-                            expiresAt,
-                            loading: false,
-                            lastChecked: Date.now(),
-                        },
-                    },
-                }))
+                publishHealth(set, ticket, {
+                    ...healthNow(get)[id],
+                    status: (daysRemaining ?? 0) > 0 ? 'active' : 'expired',
+                    daysRemaining,
+                    expiresAt,
+                    loading: false,
+                    lastChecked: Date.now(),
+                    fp,
+                }, defer)
             } else {
-                set((state) => ({
-                    health: {
-                        ...state.health,
-                        [id]: {
-                            ...state.health[id],
-                            status: 'none',
-                            daysRemaining: null,
-                            expiresAt: null,
-                            loading: false,
-                            lastChecked: Date.now(),
-                        },
-                    },
-                }))
+                publishHealth(set, ticket, {
+                    ...healthNow(get)[id],
+                    status: 'none',
+                    daysRemaining: null,
+                    expiresAt: null,
+                    loading: false,
+                    lastChecked: Date.now(),
+                    fp,
+                }, defer)
             }
-            persistHealth(get().health, get().lastRefreshed)
+            persistHealth(healthNow(get), get().lastRefreshed)
             return
         }
 
@@ -139,16 +221,16 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
             const { auth: syncAuth } = useSyncStore.getState()
             const proxyAuthHeaders: Record<string, string> = {}
             if (syncAuth.isAuthenticated) {
-                const { deriveSyncToken } = await import('@/lib/crypto')
+                const { getSyncPasswordHeader } = await import('@/lib/sync-auth')
                 proxyAuthHeaders['x-sync-user'] = syncAuth.id
-                proxyAuthHeaders['x-sync-password'] = await deriveSyncToken(syncAuth.password)
+                proxyAuthHeaders['x-sync-password'] = await getSyncPasswordHeader(syncAuth)
             }
 
             if (!proxyAuthHeaders['x-sync-user']) {
                 throw new Error('Sync login required for health checks')
             }
 
-            let daysRemaining = 0
+            let daysRemaining: number | null = 0
             let expiresAt: string | null = null
             let status: ProviderHealth['status'] = 'active'
 
@@ -240,72 +322,66 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
                     status = 'expired'
                 }
             } else {
-                set((state) => ({
-                    health: {
-                        ...state.health,
-                        [id]: { ...state.health[id], loading: false, status: 'none', lastChecked: Date.now() }
-                    }
-                }))
-                persistHealth(get().health, get().lastRefreshed)
+                publishHealth(set, ticket, { ...healthNow(get)[id], loading: false, status: 'none', lastChecked: Date.now() }, defer)
+                persistHealth(healthNow(get), get().lastRefreshed)
                 return
             }
 
-            if (daysRemaining <= 0) status = 'expired'
+            if ((daysRemaining ?? 0) <= 0) status = 'expired'
 
-            set((state) => ({
-                health: {
-                    ...state.health,
-                    [id]: {
-                        id,
-                        name: key.name,
-                        provider: key.provider,
-                        status,
-                        daysRemaining,
-                        expiresAt,
-                        lastChecked: Date.now(),
-                        loading: false,
-                    },
-                },
-            }))
+            publishHealth(set, ticket, {
+                id,
+                name: key.name,
+                provider: key.provider,
+                status,
+                daysRemaining,
+                expiresAt,
+                lastChecked: Date.now(),
+                loading: false,
+                fp,
+            }, defer)
         } catch (error) {
             const msg = error instanceof Error ? error.message : String(error)
             console.warn(`[ProviderStore] Health check failed for ${key.name}: ${msg}`)
-            set((state) => ({
-                health: {
-                    ...state.health,
-                    [id]: {
-                        ...state.health[id],
-                        status: 'error',
-                        error: msg,
-                        loading: false,
-                        lastChecked: Date.now(),
-                    },
-                },
-            }))
+            publishHealth(set, ticket, {
+                ...healthNow(get)[id],
+                status: 'error',
+                error: msg,
+                loading: false,
+                lastChecked: Date.now(),
+                fp,
+            }, defer)
         }
-        persistHealth(get().health, get().lastRefreshed)
+        persistHealth(healthNow(get), get().lastRefreshed)
     },
 
     refreshAll: async () => {
         if (get().isRefreshing) return
 
         // Load the persisted cache first if we haven't yet, so a still-fresh result short-circuits
-        // the cooldown gate instead of re-hitting every debrid API on a cold store / page load.
+        // the check gate instead of re-hitting every debrid API on a cold store / page load.
         if (!get()._hydrated) await get().hydrateFromCache()
-
-        const { lastRefreshed, health } = get()
-        const hasErrors = Object.values(health).some(h => h.status === 'error' && h.lastChecked && (Date.now() - h.lastChecked < 30 * 60 * 1000))
-        if (!hasErrors && lastRefreshed && (Date.now() - lastRefreshed < PROVIDER_COOLDOWN)) return
 
         const keys = useVaultStore.getState().keys.filter(k =>
             ['real-debrid', 'torbox', 'premiumize', 'alldebrid', 'debrid-link', 'other'].includes(k.provider)
         )
         if (keys.length === 0) return
 
+        // Only changed, stale or retry-eligible keys hit the network; unchanged keys keep
+        // their cached verdict, so revisits cost zero requests.
+        const needingCheck = keys.filter(k => providerNeedsCheck(healthNow(get)[k.id], keyFingerprint(k)))
+        if (needingCheck.length === 0) return
+
         set({ isRefreshing: true })
         try {
-            await boundedAll(keys.map((k) => () => get().refreshProvider(k.id)), 3)
-            set({ lastRefreshed: Date.now() })
+            batchDepth++
+            try {
+                await boundedAll(needingCheck.map((k) => () => get().refreshProvider(k.id, true)), 3)
+                set({ lastRefreshed: Date.now() })
+            } finally {
+                batchDepth--
+                flushHealth(set)
+            }
         } finally {
             set({ isRefreshing: false })
         }
@@ -322,8 +398,14 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
 
         set({ isRefreshing: true })
         try {
-            await boundedAll(keys.map((k) => () => get().refreshProvider(k.id)), 3)
-            set({ lastRefreshed: Date.now() })
+            batchDepth++
+            try {
+                await boundedAll(keys.map((k) => () => get().refreshProvider(k.id, true, true)), 3)
+                set({ lastRefreshed: Date.now() })
+            } finally {
+                batchDepth--
+                flushHealth(set)
+            }
         } finally {
             set({ isRefreshing: false })
         }
