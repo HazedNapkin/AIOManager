@@ -421,6 +421,10 @@ export function createHealthChecker(fastify, { fetch: injectedFetch, now = () =>
         return custom.length > 0 ? combineStatuses([host, ...custom]) : host
     }
 
+    // State of one custom check URL on its own (shared-dependency outage detection). Evaluated once
+    // per cycle by the health table, so reading it beside memberStatus never probes twice.
+    const customCheckStatus = (checkUrl) => customStatus(checkUrl)
+
     const checkCustomUrlsHealth = async (urls, ruleId, accountId) => {
         if (!Array.isArray(urls) || urls.length === 0) return true
         trace('autopilot.customCheck', 'start', { ruleId, urlCount: urls.length })
@@ -437,5 +441,5 @@ export function createHealthChecker(fastify, { fetch: injectedFetch, now = () =>
         if (Object.keys(counts).length > 0) fastify.log.info({ category: 'Autopilot', fmt: 'ap.health_signals', signals: counts, targets: table.size(), bytes: table.bytes() }, `Health signals this cycle: ${Object.entries(counts).map(([row, n]) => `${row}=${n}`).join(' ')}; targets=${table.size()} bytes=${table.bytes()}`)
     }
 
-    return { checkAddonHealthInternal, getHealthLatency, checkCustomUrlsHealth, memberStatus, beginProbeCycle, endProbeCycle }
+    return { checkAddonHealthInternal, getHealthLatency, checkCustomUrlsHealth, memberStatus, customCheckStatus, beginProbeCycle, endProbeCycle }
 }

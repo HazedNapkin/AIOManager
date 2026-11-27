@@ -164,6 +164,14 @@ If you have more than one backup:
 | 3 (Backup 2) | Second fallback | When backup 1 also fails |
 | ... | ... | ... |
 
+### When a Shared Dependency Goes Down
+
+A custom health check can watch a service your addons depend on, such as a debrid provider's API. If a check that applies to **every** addon in the chain goes down, no addon in the chain can work. By default Autopilot then disables the whole chain instead of keeping one addon switched on, and the rule shows a notice while that happens.
+
+The chain stays off until the shared check is fully healthy again. Autopilot then turns the chain back on with its usual pick: the highest-priority addon that is healthy.
+
+To keep the old behaviour, where the current addon stays on during an outage, turn off **Disable the whole chain when a shared check is down** in the rule's Custom Health Checks section.
+
 ---
 
 ## Live Chain Demo

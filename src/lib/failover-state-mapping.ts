@@ -33,6 +33,7 @@ export function rebuildRuleFromServerState(payload: Record<string, unknown>, acc
         // Only a boolean is a server statement; omitted (older server, legacy row) stays
         // undefined so the spread-merge preserves the local notification mode.
         notifyEnabled: typeof payload.notifyEnabled === 'boolean' ? payload.notifyEnabled : undefined,
+        disableChainOnOutage: typeof payload.disableChainOnOutage === 'boolean' ? payload.disableChainOnOutage : undefined,
         // Server sends [] for "none configured"; undefined-valued keys are stripped so the
         // spread-merge preserves local-only edits.
         customCheckUrls: Array.isArray(payload.customCheckUrls) && payload.customCheckUrls.length > 0

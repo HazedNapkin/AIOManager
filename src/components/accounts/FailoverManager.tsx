@@ -189,7 +189,7 @@ export function FailoverManager({
 
     const handleDuplicateRule = async (rule: typeof rules[0]) => {
         try {
-            await addRule(accountId, [...rule.priorityChain], rule.name, rule.cooldown_ms, rule.webhookUrl, rule.notifyEnabled, rule.messageTemplate, rule.customCheckUrls?.map(c => ({ ...c })) || [])
+            await addRule(accountId, [...rule.priorityChain], rule.name, rule.cooldown_ms, rule.webhookUrl, rule.notifyEnabled, rule.messageTemplate, rule.customCheckUrls?.map(c => ({ ...c })) || [], rule.disableChainOnOutage)
             toast({ title: 'Rule Duplicated', description: 'A copy of the priority chain has been created.' })
         } catch {
             toast({ title: 'Rule not duplicated', description: 'An addon can only belong to one Autopilot rule. Edit the existing chain instead.', variant: 'destructive' })
@@ -212,7 +212,8 @@ export function FailoverManager({
                 rule.webhookUrl,
                 rule.notifyEnabled,
                 rule.messageTemplate,
-                rule.customCheckUrls?.map(c => ({ ...c })) || []
+                rule.customCheckUrls?.map(c => ({ ...c })) || [],
+                rule.disableChainOnOutage
             )
                 imported++
             } catch { failed++ }

@@ -60,7 +60,7 @@ export function createAutopilotEngine(fastify, rawReconciler = null, deps = {}) 
     // Probes default to the connect-time guarded transport; an injected deps.fetch (golden harness) replaces it.
     // Pings get two thirds of the recheck interval; an overdue ping defers to the next cycle.
     const healthPingBudgetMs = deps.healthPingBudgetMs ?? Math.min(Math.floor(RULE_RECHECK_MS * 2 / 3), AUTOPILOT_CYCLE_BUDGET_MS)
-    const { checkAddonHealthInternal, getHealthLatency, memberStatus, beginProbeCycle, endProbeCycle } = (deps.createHealthChecker ?? createHealthChecker)(fastify, {
+    const { checkAddonHealthInternal, getHealthLatency, memberStatus, customCheckStatus = null, beginProbeCycle, endProbeCycle } = (deps.createHealthChecker ?? createHealthChecker)(fastify, {
         fetch: deps.fetch, now: nowMs, pingBudgetMs: healthPingBudgetMs,
         ...(deps.healthRetryDelayMs != null ? { retryDelayMs: deps.healthRetryDelayMs } : {}),
     })
@@ -72,7 +72,7 @@ export function createAutopilotEngine(fastify, rawReconciler = null, deps = {}) 
     const workerFence = workerLock?.fence ? () => workerLock.fence() : null
     runtimeState.conflicts.setRecorder?.(recordFailoverHistory)
     const cycleTargets = runtimeState.cycleTargets
-    const { siblingKey, prefetchSiblingRows, siblingChainPlans } = createSiblings({ fastify, decryptRuleField, cycleTargets, conflicts: runtimeState.conflicts })
+    const { siblingKey, prefetchSiblingRows, siblingChainPlans } = createSiblings({ fastify, decryptRuleField, cycleTargets, conflicts: runtimeState.conflicts, chainOutages: runtimeState.chainOutages })
     const { buildReconciledList } = createMerge({ fastify, stremioDriver, checkAddonHealthInternal, recordFailoverHistory, isSubstantial, fetchManifestRaw, siblingChainPlans, runtimeState })
 
     const { writeStremioCollection, enforceConnectionOnly, syncStremioLive } = createWriters({
@@ -86,7 +86,7 @@ export function createAutopilotEngine(fastify, rawReconciler = null, deps = {}) 
     const connectionRetry = createConnectionRetry({ nowMs })
     const { processAutopilotRule: processRuleUnguarded } = createProcessRule({
         fastify, nowMs, reconciler, decryptRuleField, runtimeState, cycleTargets, siblingChainPlans,
-        memberStatus, getHealthLatency, isSubstantial, fetchManifestRaw,
+        memberStatus, customCheckStatus, getHealthLatency, isSubstantial, fetchManifestRaw,
         buildReconciledList, writeStremioCollection, enforceConnectionOnly, syncStremioLive,
         recordFailoverHistory, notifyTransition, planCommit,
         ruleSnapshots: { get: ruleCache.ruleSnapshotGet, set: ruleCache.ruleSnapshotSet, getList: ruleCache.ruleListGet, holdList: ruleCache.ruleListHold, releaseList: ruleCache.ruleListRelease },

@@ -103,6 +103,7 @@ export async function initializeDatabase(fastify) {
         active_url TEXT,
         webhook_url TEXT,
         notify_enabled INTEGER,
+        outage_disables_chain INTEGER,
         stabilization TEXT,
         is_active INTEGER DEFAULT 1,
         is_automatic INTEGER DEFAULT 1,
@@ -624,6 +625,7 @@ export async function initializeDatabase(fastify) {
                 ['connection_generation', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS connection_generation TEXT`],
                 ['custom_check_urls', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS custom_check_urls TEXT DEFAULT NULL`],
                 ['notify_enabled', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS notify_enabled INTEGER`],
+                ['outage_disables_chain', `ALTER TABLE autopilot_rules ADD COLUMN IF NOT EXISTS outage_disables_chain INTEGER`],
             ]
             for (const [ruleCol, ruleAddDdl] of ruleColumnAdds) {
                 if (ruleColNames?.has(ruleCol)) continue
@@ -792,6 +794,11 @@ export async function initializeDatabase(fastify) {
             if (!hasNotifyEnabled) {
                 await db.run(`ALTER TABLE autopilot_rules ADD COLUMN notify_enabled INTEGER`)
                 fastify.log.info({ category: 'Database' }, 'Migrated: Added notify_enabled column to autopilot_rules')
+            }
+            // NULL = rule saved before the setting existed, which means on.
+            if (!tableInfo.some(col => col.name === 'outage_disables_chain')) {
+                await db.run(`ALTER TABLE autopilot_rules ADD COLUMN outage_disables_chain INTEGER`)
+                fastify.log.info({ category: 'Database' }, 'Migrated: Added outage_disables_chain column to autopilot_rules')
             }
             if (!tableInfo.some(col => col.name === 'edited_at')) {
                 await db.run(`ALTER TABLE autopilot_rules ADD COLUMN edited_at BIGINT`)

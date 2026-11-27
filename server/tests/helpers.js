@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS autopilot_rules (
   active_url TEXT,
   webhook_url TEXT,
   notify_enabled INTEGER,
+  outage_disables_chain INTEGER,
   stabilization TEXT,
   is_active INTEGER DEFAULT 1,
   is_automatic INTEGER DEFAULT 1,

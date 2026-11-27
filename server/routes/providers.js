@@ -6,6 +6,7 @@ import { PRIMARY_KEY, FALLBACK_KEYS } from '../keys.js'
 import { isSafeUrlResolved } from '../utils/ssrf.js'
 import { normalizeAddonUrl } from '../utils/addon-url.js'
 import { applyOneActiveFlags } from '../autopilot/one-active.js'
+import { isChainOutage } from '../autopilot/chain-outages.js'
 import { listStremioCredentialedAccountIds, stremioCredentialVersion } from '../lib/stremio-credentials.js'
 import { mapNuvioLoginError, nuvioDriverFrom } from './nuvio-route-helpers.js'
 import { ACCOUNT_DELETED_ERROR, isAccountTombstoned, withAccountWriteLock } from '../lib/account-tombstones.js'
@@ -79,7 +80,8 @@ export function registerProviderRoutes(fastify, reconciler) {
                 fastify.log.warn({ category: 'Reconciler' }, `[${accountId}] Automatic rule ${row.id} has no usable priority chain; skipping the reconcile write for chain protection.`)
                 return { rules: null, failClosed: true }
             }
-            rules.push({ ruleId: row.id, chain, storedList, activeUrl: activeUrl || chain[0] })
+            // A chain held off for a shared-dependency outage has no active member to restore.
+            rules.push({ ruleId: row.id, chain, storedList, activeUrl: isChainOutage(row.id) ? '' : (activeUrl || chain[0]) })
         }
         return { rules, failClosed: false }
     }

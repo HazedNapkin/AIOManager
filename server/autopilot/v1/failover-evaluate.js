@@ -33,6 +33,18 @@ export function customCheckUrlsFor(customChecks, normUrl) {
     return [...new Set(applicable.map(c => c.url))]
 }
 
+// Custom check URLs that apply to EVERY chain member (empty appliesTo, or a scope naming all of them):
+// the chain's shared dependencies. When one is down, no member of the chain can serve.
+export function sharedChainCheckUrls(customChecks, normalizedChain) {
+    if (!Array.isArray(normalizedChain) || normalizedChain.length === 0) return []
+    const shared = customChecks.filter(c => {
+        if (c.appliesTo.length === 0) return true
+        const scope = new Set(c.appliesTo.map(au => normalizeAddonUrl(au).toLowerCase()))
+        return normalizedChain.every(url => scope.has(url))
+    })
+    return [...new Set(shared.map(c => c.url))]
+}
+
 // The stored and displayed per-member shape, derived from the target streaks and clamped like before.
 export function stabilizationFrom(normalizedChain, members) {
     return Object.fromEntries(normalizedChain.map((url, i) => [url, {

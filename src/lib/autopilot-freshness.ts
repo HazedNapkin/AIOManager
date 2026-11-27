@@ -87,6 +87,8 @@ export function describeRuleError(error: AutopilotRuleError | null | undefined):
   const text = (error.message || error.code).trim()
   if (!text) return null
   const short = text.length > 80 ? `${text.slice(0, 77)}...` : text
+  // A shared-dependency outage is a deliberate state, not a failed check.
+  if (error.code === 'shared_outage') return short
   return `Last check failed: ${short}`
 }
 

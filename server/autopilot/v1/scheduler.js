@@ -141,7 +141,7 @@ export function createScheduler({ fastify, nowMs, cycleTargets, ruleCache, shoul
                 if (missIds.length > 0) {
                     const placeholders = missIds.map((_, index) => `$${index + 1}`).join(',')
                     const missRows = await db.query(
-                        `SELECT r.id, r.account_id, r.auth_key, r.priority_chain, r.addon_list, r.active_url, r.webhook_url, r.notify_enabled,
+                        `SELECT r.id, r.account_id, r.auth_key, r.priority_chain, r.addon_list, r.active_url, r.webhook_url, r.notify_enabled, r.outage_disables_chain,
                                 COALESCE(s.stabilization, r.stabilization) AS stabilization,
                                 r.is_active, r.is_automatic,
                                 COALESCE(s.last_check, r.last_check) AS last_check,

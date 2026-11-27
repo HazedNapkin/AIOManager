@@ -51,6 +51,7 @@ export interface FailoverRule {
     cooldown_ms?: number // Custom webhook cooldown for this rule
     webhookUrl?: string      // Per-rule override URL. Empty string = use global default.
     notifyEnabled?: boolean  // Per-rule notification toggle. Undefined/true = enabled.
+    disableChainOnOutage?: boolean // Disable every chain addon while a check they all depend on is down. Undefined/true = on.
     messageTemplate?: string // Custom notification message. Supports {account} {addon} {status} {from} {to} {rule}
     customCheckUrls?: CustomCheckEntry[] // Additional URLs to health-check alongside specific addons
     platform?: string
@@ -98,7 +99,7 @@ interface FailoverStore {
     initialize: () => Promise<void>
     syncServerState: () => Promise<void>
     setWebhook: (url: string, enabled: boolean) => Promise<void>
-    addRule: (accountId: string, priorityChain: string[], name?: string, cooldown_ms?: number, webhookUrl?: string, notifyEnabled?: boolean, messageTemplate?: string, customCheckUrls?: CustomCheckEntry[]) => Promise<void>
+    addRule: (accountId: string, priorityChain: string[], name?: string, cooldown_ms?: number, webhookUrl?: string, notifyEnabled?: boolean, messageTemplate?: string, customCheckUrls?: CustomCheckEntry[], disableChainOnOutage?: boolean) => Promise<void>
     updateRule: (ruleId: string, updates: Partial<FailoverRule>) => Promise<void>
     removeRule: (ruleId: string, opts?: { strict?: boolean }) => Promise<boolean>
     pauseRule: (ruleId: string) => Promise<void>
@@ -201,7 +202,8 @@ const fetchAutopilotStates = async (
         for (const [accountId, accountRules] of Object.entries(batchStates)) {
             states[accountId] = accountRules
         }
-        if (typeof data.lastWorkerRun === 'string') lastWorkerRun = data.lastWorkerRun
+        // The server sends epoch ms (scheduler nowMs()); accept a string too for older servers.
+        if (typeof data.lastWorkerRun === 'string' || typeof data.lastWorkerRun === 'number') lastWorkerRun = new Date(data.lastWorkerRun).toISOString()
         if (data.lastCycle && typeof data.lastCycle === 'object') lastCycle = data.lastCycle as Record<string, unknown>
         serverPartial = serverPartial || Boolean(data.partial)
         succeeded++
@@ -417,6 +419,7 @@ function ruleSyncPayload(rule: FailoverRule, ctx: { authKey: string, connectionI
         addonList: ctx.addonList,
         webhookUrl: rule.notifyEnabled === false ? '' : (rule.webhookUrl || ''),
         notifyEnabled: rule.notifyEnabled !== false,
+        disableChainOnOutage: rule.disableChainOnOutage !== false,
         cooldown_ms: rule.cooldown_ms,
         messageTemplate: rule.messageTemplate || null,
         customCheckUrls: normalizeCustomChecks(rule.customCheckUrls),
@@ -1050,6 +1053,9 @@ export const useFailoverStore = create<FailoverStore>((set, get) => ({
                             activeUrl: nextActiveUrl,
                             webhookUrl: nextWebhookUrl,
                             notifyEnabled: nextNotifyEnabled,
+                            disableChainOnOutage: isPendingUpdate || typeof serverRule.disableChainOnOutage !== 'boolean'
+                                ? localRule.disableChainOnOutage
+                                : (serverRule.disableChainOnOutage as boolean),
                             isActive: serverRule.isActive !== undefined ? (serverRule.isActive as boolean) : localRule.isActive,
                             isAutomatic: serverRule.isAutomatic != null ? Boolean(serverRule.isAutomatic) : localRule.isAutomatic,
                             stabilization: (serverRule.stabilization as Record<string, number | AutopilotStabilizationEntry>) || localRule.stabilization,
@@ -1145,7 +1151,7 @@ export const useFailoverStore = create<FailoverStore>((set, get) => ({
         pushGlobalWebhookToServer(enabled !== false ? url : '').catch(e => { if (import.meta.env.DEV) console.error(e) })
     },
 
-    addRule: async (accountId, priorityChain, name, cooldown_ms, webhookUrl, notifyEnabled, messageTemplate, customCheckUrls) => {
+    addRule: async (accountId, priorityChain, name, cooldown_ms, webhookUrl, notifyEnabled, messageTemplate, customCheckUrls, disableChainOnOutage) => {
         const generation = get().sessionGeneration
         const safeChain = Array.isArray(priorityChain) ? priorityChain : []
         const safeCustomChecks = normalizeCustomChecks(customCheckUrls)
@@ -1161,6 +1167,7 @@ export const useFailoverStore = create<FailoverStore>((set, get) => ({
             cooldown_ms,
             webhookUrl: webhookUrl || '',
             notifyEnabled: notifyEnabled !== false,
+            disableChainOnOutage: disableChainOnOutage !== false,
             messageTemplate: messageTemplate || undefined,
             customCheckUrls: safeCustomChecks,
             createdAt: Date.now(),
@@ -1530,6 +1537,7 @@ export const useFailoverStore = create<FailoverStore>((set, get) => ({
                     cooldown_ms: typeof newRule.cooldown_ms === 'number' ? newRule.cooldown_ms : undefined,
                     webhookUrl: typeof newRule.webhookUrl === 'string' ? newRule.webhookUrl : undefined,
                     notifyEnabled: newRule.notifyEnabled != null ? Boolean(newRule.notifyEnabled) : undefined,
+                disableChainOnOutage: newRule.disableChainOnOutage != null ? Boolean(newRule.disableChainOnOutage) : undefined,
                     messageTemplate: typeof newRule.messageTemplate === 'string' ? newRule.messageTemplate.slice(0, 1000) : undefined,
                     customCheckUrls: newRule.customCheckUrls ? normalizeCustomChecks(newRule.customCheckUrls) : undefined,
                     platform: typeof newRule.platform === 'string' ? newRule.platform : undefined,
@@ -1579,6 +1587,7 @@ export const useFailoverStore = create<FailoverStore>((set, get) => ({
                 cooldown_ms: typeof newRule.cooldown_ms === 'number' ? newRule.cooldown_ms : undefined,
                 webhookUrl: typeof newRule.webhookUrl === 'string' ? newRule.webhookUrl : undefined,
                 notifyEnabled: newRule.notifyEnabled != null ? Boolean(newRule.notifyEnabled) : undefined,
+                disableChainOnOutage: newRule.disableChainOnOutage != null ? Boolean(newRule.disableChainOnOutage) : undefined,
                 messageTemplate: typeof newRule.messageTemplate === 'string' ? newRule.messageTemplate.slice(0, 1000) : undefined,
                 customCheckUrls: newRule.customCheckUrls ? normalizeCustomChecks(newRule.customCheckUrls) : undefined,
                 platform: typeof newRule.platform === 'string' ? newRule.platform : undefined,
@@ -1903,6 +1912,7 @@ export const useFailoverStore = create<FailoverStore>((set, get) => ({
                     cooldown_ms: rule.cooldown_ms,
                     webhookUrl: rule.webhookUrl,
                     notifyEnabled: rule.notifyEnabled,
+                    disableChainOnOutage: rule.disableChainOnOutage,
                     messageTemplate: rule.messageTemplate,
                     platform: rule.platform || 'stremio',
                 })

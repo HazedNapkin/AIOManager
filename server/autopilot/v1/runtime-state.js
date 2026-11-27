@@ -1,5 +1,6 @@
 import { scrubUrls } from './url-ref.js'
 import { createConflictState } from './conflict-state.js'
+import { registerChainOutages } from '../chain-outages.js'
 
 const MAX_RULE_CHECK_ERRORS = 10000
 const MAX_ERROR_MESSAGE_LENGTH = 120
@@ -56,11 +57,13 @@ export function createRuntimeState({ nowMs, RULE_RUNTIME_TTL_MS, MAX_RULE_RUNTIM
         if (ruleRuntimeState.has(ruleId) || ruleCheckErrors.has(ruleId)) bumpRevision(ruleId)
         ruleRuntimeState.delete(ruleId)
         ruleCheckErrors.delete(ruleId)
+        chainOutages.delete(ruleId)
         conflicts.clear(ruleId)
     }
 
     const clearAccountRuleRuntimeState = (accountId) => {
         conflicts.clearAccount(accountId)
+        for (const [ruleId, owner] of chainOutages.entries()) if (owner === accountId) chainOutages.delete(ruleId)
         for (const [ruleId, state] of ruleRuntimeState.entries()) {
             if (state.accountId === accountId) { ruleRuntimeState.delete(ruleId); bumpRevision(ruleId) }
         }
@@ -106,6 +109,11 @@ export function createRuntimeState({ nowMs, RULE_RUNTIME_TTL_MS, MAX_RULE_RUNTIM
     }
 
     const cycleTargets = new Map()
+    // Rules whose whole chain is disabled because a check every member depends on is down
+    // (rule id -> account id). Siblings leave such a chain untouched instead of re-enabling
+    // its last active member from the persisted active_url.
+    const chainOutages = new Map()
+    registerChainOutages(chainOutages)
 
     return {
         setRuleRuntimeState,
@@ -118,6 +126,7 @@ export function createRuntimeState({ nowMs, RULE_RUNTIME_TTL_MS, MAX_RULE_RUNTIM
         getRuleRevision,
         shouldSkipRuleCheck,
         cycleTargets,
+        chainOutages,
         conflicts,
     }
 }

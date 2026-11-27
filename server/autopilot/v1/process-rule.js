@@ -9,7 +9,7 @@ import { isUnifiedEnforcement } from '../../config.js'
 import { applyOneActiveFlags, applyAccountChainFlags, chainMemberStates, violationFromStates } from '../one-active.js'
 import { withCurrentDestinations } from './destinations.js'
 import { unpushedConnectionIds } from './writers.js'
-import { evaluateRuleSkip, customCheckUrlsFor, decideTarget, stabilizationFrom } from './failover-evaluate.js'
+import { evaluateRuleSkip, customCheckUrlsFor, sharedChainCheckUrls, decideTarget, stabilizationFrom } from './failover-evaluate.js'
 import { TRANSITION_MESSAGES } from './failover-decision.js'
 import { stableStringify } from './commit.js'
 import { ownerPredicate } from './owner-scope.js'
@@ -27,6 +27,7 @@ export function createProcessRule({
     memberStatus, getHealthLatency, isSubstantial, fetchManifestRaw,
     buildReconciledList, writeStremioCollection, enforceConnectionOnly, syncStremioLive,
     recordFailoverHistory, notifyTransition, planCommit,
+    customCheckStatus = null,
     ruleSnapshots = null, connectionRetry = null, stremioDriver = null, workerFence = null,
 }) {
     const { setRuleRuntimeState, getRuleRuntimeState, clearRuleRuntimeState } = runtimeState
@@ -303,7 +304,42 @@ export function createProcessRule({
             accountId: rule.account_id,
             customUrls: customChecks.length > 0 ? customCheckUrlsFor(customChecks, normalizedChainUrls[i]) : [],
         })))
-        const decision = decideTarget(members, activeIndex)
+
+        // Shared-dependency outage (per-rule setting, on unless explicitly saved off): a custom check
+        // that applies to EVERY chain member is down, so no member can serve. Instead of keeping the
+        // current member forced on, the whole chain is disabled, and it stays off until every such
+        // check is fully UP again. 'restoring' marks the cycle(s) that turn the chain back on, so that
+        // write also reaches every connection, like a swap does.
+        const chainOutages = runtimeState.chainOutages || null
+        const priorOutage = chainOutages?.get(rule.id) || null
+        let chainOutage = false
+        const sharedChecks = rule.outage_disables_chain === 0 || !customCheckStatus ? [] : sharedChainCheckUrls(customChecks, normalizedChainUrls)
+        if (sharedChecks.length > 0) {
+            const sharedStates = await Promise.all(sharedChecks.map(url => customCheckStatus(url)))
+            const sharedDown = sharedStates.some(status => status.state === 'DOWN')
+            const notYetUp = sharedStates.some(status => status.state !== 'UP')
+            if (sharedDown) {
+                chainOutage = true
+            } else if (notYetUp) {
+                // Recovering (or not yet judged after a restart): hold the chain off when it already is.
+                if (priorOutage?.phase === 'off') {
+                    chainOutage = true
+                } else if (!priorOutage) {
+                    const held = !addonList ? ruleSnapshots?.get(rule.id, rule.updated_at) : null
+                    const states = held && held.chainKey === chainKey ? held.members : chainMemberStates(await ensureAddonList(), normalizedChainUrls)
+                    chainOutage = states.length > 0 && states.every(([, enabled]) => enabled === false)
+                }
+            }
+        }
+        const restoringChain = !chainOutage && !!priorOutage
+        if (chainOutage) {
+            if (priorOutage?.phase !== 'off') fastify.log.warn({ category: 'Autopilot', fmt: 'ap.shared_outage', acct: rule.account_id }, `[${maskContext(rule.account_id)}] A health check every addon in this chain depends on is down. Disabling the whole chain until it recovers.`)
+            chainOutages?.set(rule.id, { accountId: rule.account_id, phase: 'off' })
+        } else if (restoringChain && priorOutage.phase !== 'restoring') {
+            fastify.log.info({ category: 'Autopilot', fmt: 'ap.shared_outage_end', acct: rule.account_id }, `[${maskContext(rule.account_id)}] Shared health check recovered. Restoring the chain.`)
+            chainOutages?.set(rule.id, { accountId: rule.account_id, phase: 'restoring' })
+        }
+        const decision = chainOutage ? { targetIndex: -1, reason: 'shared-outage' } : decideTarget(members, activeIndex)
         if (decision.targetIndex !== -1) {
             const i = decision.targetIndex
             const url = chain[i]
@@ -353,6 +389,7 @@ export function createProcessRule({
             target: normalizedTarget,
             persisted: normalizeAddonUrl(decryptedActiveUrl || '').toLowerCase(),
             updatedAt: rule.updated_at ?? null,
+            outage: chainOutage,
         })
         const normalizedChain = normalizedChainUrls
 
@@ -361,7 +398,9 @@ export function createProcessRule({
         // the writer publishes its stale copy of the sibling chains. Chains this list cannot
         // express are handed to the write-time mirror instead, so the derivation (this rule's
         // decided targets) always outranks the platform's not-yet-updated member set.
-        const flagTarget = normalizedTarget
+        // During a shared outage no member is the target, so every member derives as disabled.
+        const flagTarget = chainOutage ? '' : normalizedTarget
+        const writeTarget = chainOutage ? '' : targetActiveUrl
         let updatedAddonList = null
         let mirrorChainUrls = []
         let ownViolation = false
@@ -399,6 +438,9 @@ export function createProcessRule({
 
         // Platform drift is not audited during the health cycle.
         const needsSync = hasChanged || violationDetected
+        // Turning a whole chain off or back on reaches every connection, exactly like a swap.
+        const chainFlip = needsSync && (chainOutage || restoringChain)
+        const pushAll = hasChanged || chainFlip
 
         let reconciledList = null
         let syncSucceeded = !needsSync
@@ -417,7 +459,7 @@ export function createProcessRule({
             if (!live) throw Object.assign(new Error('Rule was removed during the check'), { code: 'rule_changed' })
         }
         if (needsSync) {
-            const statusMsg = foundOnline ? `Swapping to: ${urlRef(normalizedTarget)}` : `Outage! Primary offline, keeping/forcing ${urlRef(normalizedTarget)}`
+            const statusMsg = chainOutage ? 'Shared health check down, disabling the whole chain' : foundOnline ? `Swapping to: ${urlRef(normalizedTarget)}` : `Outage! Primary offline, keeping/forcing ${urlRef(normalizedTarget)}`
             // Ring: only a real tier switch renders (ap.swap or ap.recovery when the primary came
             // back). Outage re-forcing has no template and keeps today's hidden behavior.
             const ringPlatforms = [decryptedAuthKey ? 'stremio' : null, hasConnectionTarget ? rule.platform : null].filter(Boolean)
@@ -432,7 +474,7 @@ export function createProcessRule({
             const pushStartedAt = Date.now()
             try {
                 if (!decryptedAuthKey) {
-                    const result = await enforceConnectionOnly(rule, updatedAddonList, chain, targetActiveUrl, siblingPlans, mirrorChainUrls, null, { healthSwap: hasChanged, heldSwap })
+                    const result = await enforceConnectionOnly(rule, updatedAddonList, chain, writeTarget, siblingPlans, mirrorChainUrls, null, { healthSwap: pushAll, heldSwap, chainOutage })
                     await ensureWorkerFence()
                     const { synced } = result
                     if (synced.length === 0) {
@@ -465,15 +507,15 @@ export function createProcessRule({
                         fastify.log.info({ category: 'Autopilot', fmt: 'ap.push', n: reconciledList?.length ?? updatedAddonList?.length, acct: rule.account_id, ref: urlRef(normalizedTarget), platforms: synced }, `[${maskContext(rule.account_id)}] Synced ${urlRef(normalizedTarget)} to ${synced.join(', ')}.`)
                     }
                 } else if (isUnifiedEnforcement() && reconciler?.enforceAccount) {
-                    const built = await buildReconciledList(decryptedAuthKey, chain, targetActiveUrl, rule.account_id, rule.id, updatedAddonList, hasChanged, rule.owner_sync_user)
+                    const built = await buildReconciledList(decryptedAuthKey, chain, writeTarget, rule.account_id, rule.id, updatedAddonList, hasChanged, rule.owner_sync_user)
                     built.canonical = await withCurrentDestinations(built.canonical, rule.account_id, rule.owner_sync_user)
                     reconciledList = built.canonical
 
                     const stremioConn = { id: `${rule.account_id}:stremio`, platform: 'stremio', accountId: rule.account_id, syncUser: rule.owner_sync_user, enabled: true, status: 'active', credentials: { authKey: decryptedAuthKey }, capabilities: ['addons'], consecutiveFailures: 0 }
-                    const connectionTargets = hasChanged ? (await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user)).filter(c => c.enabled && c.platform !== 'stremio') : []
+                    const connectionTargets = pushAll ? (await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user)).filter(c => c.enabled && c.platform !== 'stremio') : []
                     const stremioWriter = async (conn) => {
                         try {
-                            await writeStremioCollection(conn.credentials.authKey, built.canonical, { remoteAddons: built.remoteAddons, normalizedActive: built.normalizedActive, accountId: rule.account_id, syncUser: rule.owner_sync_user, connectionId: conn.id, ruleId: rule.id, chain, healthSwap: hasChanged, heldSwap, preserveUrls: built.preserveUrls || [] })
+                            await writeStremioCollection(conn.credentials.authKey, built.canonical, { remoteAddons: built.remoteAddons, normalizedActive: built.normalizedActive, accountId: rule.account_id, syncUser: rule.owner_sync_user, connectionId: conn.id, ruleId: rule.id, chain, healthSwap: pushAll, heldSwap, preserveUrls: built.preserveUrls || [] })
                         } catch (err) {
                             if (err.status === 401) {
                                 fastify.log.error({ category: 'Autopilot', fmt: 'ap.auth_expired', acct: rule.account_id }, `[${maskContext(rule.account_id)}] Auth Key Expired (401). Disabling rule.`)
@@ -504,7 +546,7 @@ export function createProcessRule({
                     const failedNote = failedPlatforms.length > 0 ? ` (push failed: ${failedPlatforms.join(', ')})` : ''
                     fastify.log.info({ category: 'Autopilot', fmt: 'ap.push', n: built.canonical.length, acct: rule.account_id, ref: urlRef(normalizedTarget), platforms: result.synced, failnote: failedPlatforms.length > 0 ? failedPlatforms : null }, `[${maskContext(rule.account_id)}] Synced ${urlRef(normalizedTarget)} to ${syncedPlatforms.join(', ')}.${failedNote}`)
                 } else {
-                    reconciledList = await syncStremioLive(decryptedAuthKey, chain, targetActiveUrl, rule.account_id, rule.id, updatedAddonList, hasChanged, rule.owner_sync_user, { healthSwap: hasChanged, heldSwap })
+                    reconciledList = await syncStremioLive(decryptedAuthKey, chain, writeTarget, rule.account_id, rule.id, updatedAddonList, hasChanged, rule.owner_sync_user, { healthSwap: pushAll, heldSwap, chainOutage })
                     await ensureWorkerFence()
                     syncSucceeded = true
                     confirmedScopes = ['stremio']
@@ -513,7 +555,7 @@ export function createProcessRule({
                     const failedPlatforms = []
                     const stremioTarget = { id: `${rule.account_id}:stremio`, platform: 'stremio', enabled: true }
                     pushedPlatforms = [{ id: stremioTarget.id, platform: 'stremio', ok: true }]
-                    if (hasChanged && reconciler) {
+                    if (pushAll && reconciler) {
                         let connTargets = []
                         try {
                             const conns = await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user)
@@ -521,7 +563,7 @@ export function createProcessRule({
                             connTargets = targets
                             if (targets.length > 0) {
                                 const outcome = preserveUrls.length > 0
-                                    ? await reconciler.enforceAccount(rule.account_id, targets, reconciledList ?? updatedAddonList, { requiredUrls: chain, requiredActiveUrl: targetActiveUrl, preserveUrls, canWrite: () => canWriteWithFence(rule), workerFence })
+                                    ? await reconciler.enforceAccount(rule.account_id, targets, reconciledList ?? updatedAddonList, { ...(chainOutage ? {} : { requiredUrls: chain, requiredActiveUrl: targetActiveUrl }), preserveUrls, canWrite: () => canWriteWithFence(rule), workerFence })
                                     : await reconciler.reconcileAccount(rule.account_id, null, conns, reconciledList ?? updatedAddonList, { canWrite: () => canWriteWithFence(rule), workerFence })
                                 await ensureWorkerFence()
                                 const unreachedIds = preserveUrls.length > 0 ? new Set(unpushedConnectionIds(targets, outcome)) : null
@@ -546,7 +588,7 @@ export function createProcessRule({
                 }
 
                 if (syncSucceeded) await ensureWorkerFence()
-                if (syncSucceeded) runtimeState.conflicts?.recordWrite(rule, normalizedChain.filter(url => !preserveUrls.includes(url)), normalizedTarget, confirmedScopes)
+                if (syncSucceeded) runtimeState.conflicts?.recordWrite(rule, normalizedChain.filter(url => !preserveUrls.includes(url)), flagTarget, confirmedScopes)
 
                 // Post-write owner recheck (snapshot only, zero DB reads): a block that
                 // landed while the platform write was in flight suppresses the failover
@@ -619,6 +661,12 @@ export function createProcessRule({
         }
 
         if (syncSucceeded && !showConflict()) clearCheckError(rule.id)
+        if (chainOutage) {
+            noteCheckError(rule.id, rule.account_id, 'shared_outage', 'A health check every addon in this chain depends on is down. All of them are disabled until it recovers.')
+        } else if (restoringChain && syncSucceeded) {
+            // The chain is back on everywhere (or needed no write): the outage is over.
+            chainOutages?.delete(rule.id)
+        }
         if (needsSync && !syncSucceeded) ruleSnapshots?.holdList?.(rule.id, rule.updated_at, addonListRaw)
         else if (needsSync) ruleSnapshots?.releaseList?.(rule.id)
 

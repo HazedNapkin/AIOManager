@@ -124,7 +124,7 @@ export function createWriters({ fastify, nowMs, reconciler, stremioDriver, sibli
     }
 
     // onlyConnectionIds narrows the push to those connections (a retry of earlier failed pushes).
-    const enforceConnectionOnly = async (rule, reconciledAddons, chain = [], activeUrl = null, siblingPlans = null, mirrorUrls = null, onlyConnectionIds = null, { healthSwap = false, heldSwap = null, echo = false } = {}) => {
+    const enforceConnectionOnly = async (rule, reconciledAddons, chain = [], activeUrl = null, siblingPlans = null, mirrorUrls = null, onlyConnectionIds = null, { healthSwap = false, heldSwap = null, echo = false, chainOutage = false } = {}) => {
         if (!reconciler?.enforceAccount) return { synced: [] }
         const connections = await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user)
         const targets = (connections || []).filter(c =>
@@ -136,7 +136,8 @@ export function createWriters({ fastify, nowMs, reconciler, stremioDriver, sibli
             return { synced: [] }
         }
         // Chain guard: refuses writes that would drop the managed chain or its active tier.
-        const guardOpts = (Array.isArray(chain) && chain.length > 0)
+        // A shared-dependency outage disables this chain on purpose, so only its siblings stay guarded.
+        const guardOpts = (!chainOutage && Array.isArray(chain) && chain.length > 0)
             ? { requiredUrls: chain, requiredActiveUrl: activeUrl }
             : {}
         const plans = siblingPlans || (await siblingChainPlans(rule.account_id, rule.id, chain, rule.owner_sync_user, null, reconciledAddons))
@@ -154,7 +155,8 @@ export function createWriters({ fastify, nowMs, reconciler, stremioDriver, sibli
         // If the encrypted snapshot has no enabled member for its own chain,
         // let the write-slot live read rehydrate it. The final guard still
         // blocks the write when the provider cannot prove the chain exists.
-        const recoveryUrls = carriesEnabledOwnTarget ? [] : chain
+        // An all-off chain during a shared outage is intended: never rehydrate it from the live list.
+        const recoveryUrls = (carriesEnabledOwnTarget || chainOutage) ? [] : chain
         const foreignChainUrls = [...new Set([...(mirrorUrls || []), ...recoveryUrls])]
         const conflicts = runtimeState?.conflicts
         const fightCapable = !!conflicts?.fightBudget && !healthSwap
@@ -186,7 +188,7 @@ export function createWriters({ fastify, nowMs, reconciler, stremioDriver, sibli
                 ? foreignChainUrls
                 : plans.flatMap(p => p.urls),
             // Guard scope: every chain this account manages, not just this rule's.
-            managedChains: [{ urls: chain, target: activeUrl }, ...plans],
+            managedChains: chainOutage ? plans : [{ urls: chain, target: activeUrl }, ...plans],
         })
         const heldFromLive = Object.values(result.conflictHolds || {})[0]
         if (heldFromLive?.alreadyLive) {

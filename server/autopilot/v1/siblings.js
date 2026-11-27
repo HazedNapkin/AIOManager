@@ -4,7 +4,7 @@ import { decrypt } from '../../crypto.js'
 import { FALLBACK_KEYS } from '../../keys.js'
 import { maskContext } from '../../utils/log-helpers.js'
 
-export function createSiblings({ fastify, decryptRuleField, cycleTargets, conflicts = null }) {
+export function createSiblings({ fastify, decryptRuleField, cycleTargets, conflicts = null, chainOutages = null }) {
     // Sibling chains of the same account: chain membership is stable (only the active member
     // moves), so reading it from the rule rows is safe; the sibling's *target* is read from
     // the current cycle first (a rule persists active_url only after the whole account batch,
@@ -187,7 +187,10 @@ export function createSiblings({ fastify, decryptRuleField, cycleTargets, confli
                 && fullChain.includes(decision.target)
                 ? decision.target
                 : null
-            const target = decided ?? (fullChain.includes(persisted) ? persisted : null)
+            // A chain disabled for a shared-dependency outage has no target: it is protected below,
+            // so this rule's write keeps its live (all-off) state instead of re-enabling a member.
+            const inOutage = decision ? decision.outage === true : chainOutages?.get(row.id)?.phase === 'off'
+            const target = inOutage ? null : (decided ?? (fullChain.includes(persisted) ? persisted : null))
             return { row, fullChain, target }
         })
         // A skipped sibling owns its whole live chain, including its unshared members.

@@ -7,6 +7,7 @@ import { restrictToVerticalAxis } from '@dnd-kit/modifiers'
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import { Switch } from "@/components/ui/switch"
 import {
     Select,
     SelectContent,
@@ -108,6 +109,7 @@ export function RuleDialog({
     const [ruleNotifyMode, setRuleNotifyMode] = useState<'default' | 'custom' | 'off'>('default')
     const [ruleMessageTemplate, setRuleMessageTemplate] = useState("")
     const [customChecks, setCustomChecks] = useState<CustomCheckRow[]>([])
+    const [disableChainOnOutage, setDisableChainOnOutage] = useState(true)
     const [urlTestResults, setUrlTestResults] = useState<UrlTestResults>({})
     const [expandedChecks, setExpandedChecks] = useState<Set<number>>(new Set())
     const [scopeError, setScopeError] = useState<ScopeValidationError | null>(null)
@@ -151,6 +153,7 @@ export function RuleDialog({
         setRuleNotifyMode(rule ? (rule.notifyEnabled === false ? 'off' : rule.webhookUrl ? 'custom' : 'default') : (globalWebhookConfigured ? 'default' : 'off'))
         setRuleWebhookUrl(rule?.webhookUrl || "")
         setRuleMessageTemplate(rule?.messageTemplate || "")
+        setDisableChainOnOutage(rule?.disableChainOnOutage !== false)
         const normalized = normalizeCustomChecks(rule?.customCheckUrls)
         setCustomChecks(normalized.map(entry => ({ ...entry, rowId: nextCheckRowId() })))
         const initialExpanded = new Set<number>()
@@ -247,11 +250,12 @@ export function RuleDialog({
                     webhookUrl,
                     messageTemplate,
                     customCheckUrls: filteredCustomChecks,
+                    disableChainOnOutage,
                 })
                 toast({ title: "Rule Updated", description: "Rule settings modified." })
                 setEditingRuleId(null)
             } else {
-                await addRule(accountId, filteredChain, ruleName.trim() || undefined, cooldownMs, webhookUrl, notifyEnabled, messageTemplate, filteredCustomChecks)
+                await addRule(accountId, filteredChain, ruleName.trim() || undefined, cooldownMs, webhookUrl, notifyEnabled, messageTemplate, filteredCustomChecks, disableChainOnOutage)
                 toast({ title: "Rule Created", description: "Autopilot is now monitoring this chain." })
             }
 
@@ -789,6 +793,18 @@ export function RuleDialog({
                                         <Plus className="w-3.5 h-3.5" /> Add URL
                                     </Button>
                                 )}
+
+                                <div className="flex items-start justify-between gap-3 pt-1">
+                                    <div className="space-y-0.5">
+                                        <p className="text-sm font-medium">Disable the whole chain when a shared check is down</p>
+                                        <p className="text-xs text-muted-foreground/60">When a URL that every addon in this chain depends on goes down, turn all of them off instead of keeping one on. They come back once it recovers.</p>
+                                    </div>
+                                    <Switch
+                                        checked={disableChainOnOutage}
+                                        onCheckedChange={setDisableChainOnOutage}
+                                        aria-label="Disable the whole chain when a shared check is down"
+                                    />
+                                </div>
                             </div>
 
                             <div data-theme-part="panel" className="bg-muted/20 border border-border/40 rounded-2xl p-4 space-y-3">
