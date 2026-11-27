@@ -3,7 +3,7 @@ import { type Connection } from '@/types/connection'
 import { getStremioAuthKey, getStremioConnection, getCachedAuthKey, getEncryptionKey, getAccountById, persistAccounts, sanitizeAddonManifest } from '@/store/accountStore'
 import { getAddons } from '@/api/addons'
 import { fetchConnectionToken } from '@/api/connection'
-import { nuvioDriverFor, realStreamDriverFor } from '@/lib/drivers/factory'
+import { nuvioDriverFor } from '@/lib/drivers/factory'
 import type { AddonDescriptor } from '@/types/addon'
 import { normalizeAddonUrl } from '@/lib/utils'
 import { reconcileTombstones } from '@/lib/addon-tombstones'
@@ -36,7 +36,7 @@ function sotStremioLoginId(account: Account, sot: SoT): string | undefined {
 export function determineSourceOfTruth(account: Account): SoT | null {
     if (account.sourceOfTruth) {
         if (account.sourceOfTruth === 'stremio-native' && getStremioAuthKey(account)) return { type: 'stremio-native' }
-        const conn = account.connections?.find(c => c.enabled && c.id === account.sourceOfTruth)
+        const conn = account.connections?.find(c => c.enabled && c.platform !== 'realstream' && c.id === account.sourceOfTruth)
         if (conn) return { type: 'connection', conn }
     }
 
@@ -78,15 +78,6 @@ export async function fetchSoTAddons(account: Account, sot: SoT, forceRefresh: b
             return rawAddons.map(r => ({
                 transportUrl: String(r.url || ''),
                 manifest: sanitizeAddonManifest({ name: String(r.name || '') } as any, String(r.url || '')),
-                flags: { enabled: r.enabled !== false }
-            })) as AddonDescriptor[]
-        } else if (conn.platform === 'realstream') {
-            const token = await fetchConnectionToken(account.id, conn.id, 'realstream')
-            const userId = conn.credentials?.userId || ''
-            const rawAddons = await realStreamDriverFor(conn).readAddons(token.accessToken, userId) as Record<string, unknown>[]
-            return rawAddons.map(r => ({
-                transportUrl: String(r.manifestUrl || r.baseUrl || ''),
-                manifest: sanitizeAddonManifest({ name: String(r.name || '') } as any, String(r.manifestUrl || r.baseUrl || '')),
                 flags: { enabled: r.enabled !== false }
             })) as AddonDescriptor[]
         }

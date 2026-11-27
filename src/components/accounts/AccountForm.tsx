@@ -24,7 +24,7 @@ import {
 } from '@/components/ui/select'
 import { useAccounts } from '@/hooks/useAccounts'
 import { useUIStore } from '@/store/uiStore'
-import { useAccountStore, hasPlatformConnection, getStremioConnection } from '@/store/accountStore'
+import { useAccountStore, hasPlatformConnection, getStremioAuthKey, getStremioConnection } from '@/store/accountStore'
 import {
   AlertCircle,
   Check,
@@ -1294,7 +1294,7 @@ export function AccountForm() {
                 {getStremioAuthKey(liveAccount || editingAccount || { authKey: authKey, addons: [], lastSync: new Date(), id: '', name: '', status: 'active' } as any) && (
                   <SelectItem value="stremio-native">Stremio (Native)</SelectItem>
                 )}
-                {((liveAccount || editingAccount)?.connections || []).filter(c => c.enabled).map(conn => (
+                {((liveAccount || editingAccount)?.connections || []).filter(c => c.enabled && c.platform !== 'realstream').map(conn => (
                   <SelectItem key={conn.id} value={conn.id}>{capitalize(conn.platform)} ({conn.credentials?.email || conn.credentials?.profileId || 'Connection'})</SelectItem>
                 ))}
               </SelectContent>
@@ -1792,7 +1792,7 @@ export function AccountForm() {
                       {getStremioAuthKey(liveAccount || editingAccount || { authKey: authKey, addons: [], lastSync: new Date(), id: '', name: '', status: 'active' } as any) && (
                         <SelectItem value="stremio-native">Stremio (Native)</SelectItem>
                       )}
-                      {((liveAccount || editingAccount)?.connections || []).filter(c => c.enabled).map(conn => (
+                      {((liveAccount || editingAccount)?.connections || []).filter(c => c.enabled && c.platform !== 'realstream').map(conn => (
                         <SelectItem key={conn.id} value={conn.id}>{capitalize(conn.platform)} ({conn.credentials?.email || conn.credentials?.profileId || 'Connection'})</SelectItem>
                       ))}
                     </SelectContent>
