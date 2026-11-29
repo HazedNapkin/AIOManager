@@ -1,8 +1,8 @@
 import { type Account } from '@/types/account'
 import { type Connection } from '@/types/connection'
-import { getStremioAuthKey, getStremioConnection, getCachedAuthKey, getEncryptionKey, getAccountById, persistAccounts, sanitizeAddonManifest } from '@/store/accountStore'
+import { getStremioAuthKey, getStremioConnection, getCachedAuthKey, getEncryptionKey, getAccountById, persistAccounts, sanitizeAddonManifest, isAuthError } from '@/store/accountStore'
 import { getAddons } from '@/api/addons'
-import { fetchConnectionToken } from '@/api/connection'
+import { fetchConnectionToken, hashRejectedToken, isNuvioJwtAuthError } from '@/api/connection'
 import { nuvioDriverFor } from '@/lib/drivers/factory'
 import type { AddonDescriptor } from '@/types/addon'
 import { normalizeAddonUrl } from '@/lib/utils'
@@ -50,14 +50,31 @@ export async function fetchSoTAddons(account: Account, sot: SoT, forceRefresh: b
     } else {
         const conn = sot.conn
         if (conn.platform === 'nuvio') {
-            const { getCachedNuvioToken, setCachedNuvioToken } = await import('@/lib/nuvio-token-cache')
+            const { getCachedNuvioToken, setCachedNuvioToken, invalidateNuvioToken } = await import('@/lib/nuvio-token-cache')
+            // The connection's own Nuvio instance: a token vended for the default one cannot read it.
+            const baseUrl = conn.credentials?.baseUrl
             let token = getCachedNuvioToken(conn.id)
             if (!token) {
-                token = await fetchConnectionToken(account.id, conn.id, 'nuvio')
+                token = await fetchConnectionToken(account.id, conn.id, 'nuvio', baseUrl)
                 setCachedNuvioToken(conn.id, token)
             }
             const profileId = conn.credentials?.profileIndex || conn.credentials?.profileId
-            const rawAddons = await nuvioDriverFor(conn).readAddons(token.accessToken, profileId) as Record<string, unknown>[]
+            const driver = nuvioDriverFor(conn)
+            let rawAddons: Record<string, unknown>[]
+            try {
+                rawAddons = await driver.readAddons(token.accessToken, profileId) as Record<string, unknown>[]
+            } catch (readError) {
+                // A cached bearer can be revoked before it expires: invalidate it and retry the
+                // read once (a JWT-type 401 asks the server to revalidate that exact token).
+                if (!isAuthError(readError)) throw readError
+                const forcedHash = isNuvioJwtAuthError(readError) ? await hashRejectedToken(token.accessToken) : undefined
+                invalidateNuvioToken(conn.id)
+                const { invalidateNuvioProfileCache } = await import('@/lib/nuvio-profile-cache')
+                invalidateNuvioProfileCache()
+                token = await fetchConnectionToken(account.id, conn.id, 'nuvio', baseUrl, forcedHash ? { rejectedTokenHash: forcedHash } : undefined)
+                setCachedNuvioToken(conn.id, token)
+                rawAddons = await driver.readAddons(token.accessToken, profileId) as Record<string, unknown>[]
+            }
             return rawAddons.map(r => ({
                 transportUrl: String(r.url || ''),
                 manifest: sanitizeAddonManifest({ name: String(r.name || '') } as any, String(r.url || '')),
@@ -70,7 +87,39 @@ export async function fetchSoTAddons(account: Account, sot: SoT, forceRefresh: b
 
 const phantomDebounceCache = new Map<string, { missingUrls: string[], timestamp: number }>()
 
-export async function syncExternalAddonManagement(id: string, forceRefresh: boolean, pollStartTime: number = Date.now()): Promise<{ changed: boolean, authKeyRefreshed: boolean }> {
+// An empty source read is treated as a transient failure and retried: quickly for two
+// minutes, then every minute, for at most half an hour. One retry is pending per account
+// at a time, and each runs as a normal scheduled sync so it holds the account's sync lock.
+const EMPTY_RETRY_FAST_MS = 120_000
+const EMPTY_RETRY_MAX_MS = 30 * 60_000
+const emptyReadRetries = new Map<string, { timer?: ReturnType<typeof setTimeout>; startedAt: number }>()
+
+function scheduleEmptyReadRetry(id: string): void {
+    const prev = emptyReadRetries.get(id)
+    if (prev?.timer) return
+    const startedAt = prev?.startedAt ?? Date.now()
+    const elapsed = Date.now() - startedAt
+    if (elapsed > EMPTY_RETRY_MAX_MS) {
+        emptyReadRetries.delete(id)
+        console.warn('[ExternalAddonSync] Source still empty after 30 minutes; retrying on the next regular sync.')
+        return
+    }
+    const delay = elapsed < EMPTY_RETRY_FAST_MS ? 10_000 : 60_000
+    console.warn(`[ExternalAddonSync] Source returned an empty list. Safeguard triggered, aborting sync. Next try in ${delay / 1000}s.`)
+    const timer = setTimeout(() => {
+        emptyReadRetries.set(id, { startedAt })
+        import('./accountSync').then(m => m.scheduleSyncAccount(id)).catch(e => console.error(e))
+    }, delay)
+    emptyReadRetries.set(id, { timer, startedAt })
+}
+
+function clearEmptyReadRetry(id: string): void {
+    const entry = emptyReadRetries.get(id)
+    if (entry?.timer) clearTimeout(entry.timer)
+    emptyReadRetries.delete(id)
+}
+
+export async function syncExternalAddonManagement(id: string, forceRefresh: boolean): Promise<{ changed: boolean, authKeyRefreshed: boolean }> {
     const store = await getStore()
     const account = getAccountById(store.getState().accounts, id)
     if (!account) throw new Error('Account not found')
@@ -82,15 +131,8 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
 
     const sotAddons = await fetchSoTAddons(account, sot, forceRefresh)
     
-    const nowMs = Date.now()
-    const elapsed = nowMs - pollStartTime
-    const nextPollDelay = elapsed < 120_000 ? 10_000 : 60_000
-
     if (sotAddons.length === 0) {
-        console.warn(`[ExternalAddonSync] SoT returned empty list. Safeguard triggered, aborting sync. Next poll in ${nextPollDelay/1000}s.`)
-        setTimeout(() => {
-            syncExternalAddonManagement(id, forceRefresh, pollStartTime).catch(e => console.error(e))
-        }, nextPollDelay)
+        scheduleEmptyReadRetry(id)
         return { changed: false, authKeyRefreshed: false }
     }
 
@@ -107,10 +149,7 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
             await new Promise(r => setTimeout(r, 5000))
             const reFetched = await fetchSoTAddons(account, sot, forceRefresh)
             if (reFetched.length === 0) {
-                console.warn(`[ExternalAddonSync] SoT returned empty list during re-fetch. Safeguard triggered. Next poll in ${nextPollDelay/1000}s.`)
-                setTimeout(() => {
-                    syncExternalAddonManagement(id, forceRefresh, pollStartTime).catch(e => console.error(e))
-                }, nextPollDelay)
+                scheduleEmptyReadRetry(id)
                 return { changed: false, authKeyRefreshed: false }
             }
             
@@ -119,6 +158,7 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
     }
     
     phantomDebounceCache.delete(id)
+    clearEmptyReadRetry(id)
 
     // A removal AIOManager is still pushing must not be read back in from the source.
     const liveSoT = sotAddons.filter(a => !syncManager.isPendingRemoval(id, a.transportUrl))

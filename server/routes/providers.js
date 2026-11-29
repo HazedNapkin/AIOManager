@@ -91,7 +91,6 @@ export function registerProviderRoutes(fastify, reconciler) {
         for (const rule of matchedRules) {
             for (const url of rule.chain) chainUrlSet.add(normalizeAddonUrl(url))
         }
-        const base = (clientAddons || []).filter(a => a && !chainUrlSet.has(normalizeAddonUrl(a.transportUrl)))
         // Destination policy home is the CLIENT's canonical row: stored rule lists may
         // predate a policy edit, so the overlay grafts the client row's destinations
         // onto every chain member it re-derives — the per-connection projection in
@@ -116,7 +115,21 @@ export function registerProviderRoutes(fastify, reconciler) {
                     : { transportUrl: url, ...(destinations ? { destinations } : {}), flags: { enabled: norm === normalizedActive } })
             }
         }
-        return [...base, ...claimed.values()]
+        // Chain members keep the position the client list gives them: Nuvio stores
+        // sort_order, so appending them would move every chain to the bottom of the
+        // platform list on each client push. Members the client list lacks are appended.
+        const out = []
+        const placed = new Set()
+        for (const a of (clientAddons || [])) {
+            if (!a) continue
+            const norm = normalizeAddonUrl(a.transportUrl)
+            if (!chainUrlSet.has(norm)) { out.push(a); continue }
+            if (placed.has(norm) || !claimed.has(norm)) continue
+            out.push(claimed.get(norm))
+            placed.add(norm)
+        }
+        for (const [norm, member] of claimed) if (!placed.has(norm)) out.push(member)
+        return out
     }
 
     fastify.post('/api/providers/sync/:accountId', {
