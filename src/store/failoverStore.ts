@@ -402,7 +402,7 @@ const unregisterFocusPulse = () => {
 // server can store "notifications off" for this rule; webhookUrl alone cannot express it
 // ('' already means "use the global webhook"). connectionGeneration carries the bound
 // connection's incarnation token so the server stamps it on the rule row.
-function ruleSyncPayload(rule: FailoverRule, ctx: { authKey: string, connectionId?: string, connectionGeneration?: string, credentialType?: string, platform?: string, addonList: unknown[] }) {
+function ruleSyncPayload(rule: FailoverRule, ctx: { authKey: string, connectionId?: string, connectionGeneration?: string, credentialType?: string, platform?: string, addonList: unknown[], externalAddonManagement: boolean }) {
     return {
         id: rule.id,
         accountId: rule.accountId,
@@ -420,6 +420,8 @@ function ruleSyncPayload(rule: FailoverRule, ctx: { authKey: string, connectionI
         webhookUrl: rule.notifyEnabled === false ? '' : (rule.webhookUrl || ''),
         notifyEnabled: rule.notifyEnabled !== false,
         disableChainOnOutage: rule.disableChainOnOutage !== false,
+        // The account's addons are managed outside AIOManager: the server rebuilds each write from the live list.
+        externalAddonManagement: ctx.externalAddonManagement,
         cooldown_ms: rule.cooldown_ms,
         messageTemplate: rule.messageTemplate || null,
         customCheckUrls: normalizeCustomChecks(rule.customCheckUrls),
@@ -479,7 +481,7 @@ const syncRuleToServer = async (rule: FailoverRule, opts?: { strict?: boolean })
                 'x-sync-password': syncToken,
                 'x-sync-user': auth.id
             },
-            body: JSON.stringify(ruleSyncPayload(rule, { authKey, connectionId, connectionGeneration, credentialType, platform, addonList }))
+            body: JSON.stringify(ruleSyncPayload(rule, { authKey, connectionId, connectionGeneration, credentialType, platform, addonList, externalAddonManagement: account.allowExternalAddonManagement === true }))
         })
         // A 409 chain_overlap body carries the user-facing message; any other status gets
         // the bounded generic one.
@@ -541,7 +543,7 @@ const syncRulesToServerBatch = async (rules: FailoverRule[]): Promise<RuleBatchO
             if (!target) continue
             const { connectionId, connectionGeneration, credentialType, platform } = target
             const addonList = account.addons || []
-            payload.push(ruleSyncPayload(rule, { authKey, connectionId, connectionGeneration, credentialType, platform, addonList }))
+            payload.push(ruleSyncPayload(rule, { authKey, connectionId, connectionGeneration, credentialType, platform, addonList, externalAddonManagement: account.allowExternalAddonManagement === true }))
         }
 
         const sentIds = payload.map(p => p.id)

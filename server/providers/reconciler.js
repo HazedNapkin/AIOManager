@@ -441,23 +441,34 @@ function enqueuePlatformWrite(connection, run) {
 // resurrect a deletion this write is supposed to land.
 // `excludedUrls` (normalized) are this connection's destination-policy removals: a
 // deliberately excluded member must never be mirrored back as a foreign row either.
-async function reconcileForeignChains(driver, connection, canonical, requiredUrls, foreignChainUrls, excludedUrls = null, managedChains = null, preserveUrls = null, observeLive = null, preserveLiveChain = false) {
+async function reconcileForeignChains(driver, connection, canonical, requiredUrls, foreignChainUrls, excludedUrls = null, managedChains = null, preserveUrls = null, observeLive = null, preserveLiveChain = false, liveBase = false) {
     const foreign = new Set((Array.isArray(foreignChainUrls) ? foreignChainUrls : []).map(u => normalizeUrl(u)))
     const own = new Set((Array.isArray(requiredUrls) ? requiredUrls : []).map(u => normalizeUrl(u)))
     const preserved = new Set((Array.isArray(preserveUrls) ? preserveUrls : []).map(normalizeUrl).filter(Boolean))
-    if (foreign.size === 0 && own.size === 0 && preserved.size === 0 && !preserveLiveChain) return canonical
+    if (!liveBase && foreign.size === 0 && own.size === 0 && preserved.size === 0 && !preserveLiveChain) return canonical
     const excluded = excludedUrls instanceof Set && excludedUrls.size > 0 ? excludedUrls : null
     const urlOf = (a) => normalizeUrl(a?.transportUrl || a?.url || '')
     let live = []
     try {
         live = await readPlatformAddons(driver, connection)
     } catch (err) {
-        if (preserved.size > 0 || preserveLiveChain) return null
+        // A live-based write never falls back to the stored snapshot: that snapshot is what
+        // resurrects addons an external manager already removed.
+        if (preserved.size > 0 || preserveLiveChain || liveBase) return null
         // Conservative fallback: with no live read the stored snapshot is the only source.
         trace('reconciler', 'reconcileForeignChains.readFailed', { platform: connection.platform, error: err.message })
         return canonical
     }
-    if (!Array.isArray(live)) return preserved.size > 0 || preserveLiveChain ? null : canonical
+    if (!Array.isArray(live)) return preserved.size > 0 || preserveLiveChain || liveBase ? null : canonical
+    if (liveBase) {
+        // An empty live read is indistinguishable from a failed one; skip rather than rebuild from nothing.
+        if (live.length === 0) return null
+        const chainUrls = new Set([...own, ...foreign, ...preserved])
+        for (const chain of managedChains || []) for (const u of chain?.urls || []) chainUrls.add(normalizeUrl(u))
+        chainUrls.delete('')
+        canonical = rebaseOnLiveCollection(canonical, live, chainUrls)
+        trace('reconciler', 'reconcileForeignChains.liveBase', { platform: connection.platform, live: live.length, count: canonical.length })
+    }
     if (preserveLiveChain) {
         for (const row of live) {
             const url = urlOf(row)
@@ -567,6 +578,59 @@ async function reconcileForeignChains(driver, connection, canonical, requiredUrl
         out = rebuilt
     }
     trace('reconciler', 'reconcileForeignChains.merged', { platform: connection.platform, foreign: foreign.size, count: out.length })
+    return out
+}
+
+// External addon management: the platform's live list is the source of truth for every
+// addon Autopilot does not manage, so a stored rule snapshot never re-adds an addon that
+// was removed or replaced outside AIOManager (e.g. an auto-updater swapping versions).
+// Chain members (`chainUrls`) keep the decided snapshot rows exactly as before; every
+// other row follows the live list's membership, order and enabled state, and borrows the
+// snapshot's manifest/metadata when it has one so custom names still apply.
+export function rebaseOnLiveCollection(canonical, live, chainUrls) {
+    const urlOf = (a) => normalizeUrl(a?.transportUrl || a?.url || '')
+    const liveEnabled = (row) => (row?.flags?.enabled ?? row?.enabled) !== false
+    const snapshot = Array.isArray(canonical) ? canonical : []
+    chainUrls = new Set([...(chainUrls || [])].map(u => normalizeUrl(u)).filter(Boolean))
+    const byUrl = new Map()
+    for (const row of snapshot) {
+        const url = urlOf(row)
+        if (url && !byUrl.has(url)) byUrl.set(url, row)
+    }
+    const out = []
+    const seen = new Set()
+    for (const row of Array.isArray(live) ? live : []) {
+        const url = urlOf(row)
+        if (!url || seen.has(url)) continue
+        const known = byUrl.get(url)
+        if (chainUrls.has(url)) {
+            // Decided by Autopilot: only the snapshot row may be written (absent means decided off).
+            if (known) { out.push(known); seen.add(url) }
+            continue
+        }
+        seen.add(url)
+        out.push(known
+            ? { ...known, flags: { ...(known.flags || {}), enabled: liveEnabled(row) } }
+            : {
+                transportUrl: row.transportUrl || row.url,
+                manifest: row.manifest || { name: row.name || '' },
+                flags: { ...(row.flags || {}), enabled: liveEnabled(row) },
+            })
+    }
+    // Chain rows the snapshot carries but the live list lacks stay, placed after their
+    // nearest snapshot predecessor that made it into the list.
+    for (let i = 0; i < snapshot.length; i++) {
+        const row = snapshot[i]
+        const url = urlOf(row)
+        if (!url || seen.has(url) || !chainUrls.has(url)) continue
+        let at = 0
+        for (let j = i - 1; j >= 0; j--) {
+            const idx = out.findIndex(r => urlOf(r) === urlOf(snapshot[j]))
+            if (idx !== -1) { at = idx + 1; break }
+        }
+        out.splice(at, 0, row)
+        seen.add(url)
+    }
     return out
 }
 
@@ -919,12 +983,12 @@ export function createReconciler(fastify) {
                     const driver = await loadDriver(connection.platform, connection.credentials || {}, connection)
                     if (!driver) continue
                     const outcome = await writePlatformAddons(driver, connection, effective, 'enforce', async (list) => {
-                        const merged = await reconcileForeignChains(driver, connection, list, requiredUrls, opts.foreignChainUrls, excludedUrls, managedChains, opts.preserveUrls, opts.observeLive, opts.preserveLiveChain)
+                        const merged = await reconcileForeignChains(driver, connection, list, requiredUrls, opts.foreignChainUrls, excludedUrls, managedChains, opts.preserveUrls, opts.observeLive, opts.preserveLiveChain, opts.liveBase === true)
                         if (merged?.conflict) {
                             conflictHolds[connId] = merged.conflict
                             return { skip: true, reason: 'contested_by_other_writer' }
                         }
-                        if (merged === null) return { skip: true, reason: 'The live collection could not be read to preserve contested addons.' }
+                        if (merged === null) return { skip: true, reason: opts.liveBase === true ? 'The live collection could not be read for an externally managed account.' : 'The live collection could not be read to preserve contested addons.' }
                         // Belt-and-braces: no merge step may ride an excluded row
                         // back onto this connection's write (E2).
                         const finalList = excludedUrls.size > 0

@@ -275,7 +275,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
         && ((existingRule.platform || 'stremio').toLowerCase() !== (platform || 'stremio').toLowerCase()
             || (existingRule.connection_id || null) !== (connectionId || null))
 
-    async function checkPlaintextEqual(existingRule, { authKey, priorityChain, addonList, activeUrl, webhookUrl, notifyEnabled, disableChainOnOutage, is_active, is_automatic, cooldown_ms, messageTemplate, name, customCheckUrls }) {
+    async function checkPlaintextEqual(existingRule, { authKey, priorityChain, addonList, activeUrl, webhookUrl, notifyEnabled, disableChainOnOutage, externalAddonManagement, is_active, is_automatic, cooldown_ms, messageTemplate, name, customCheckUrls }) {
         if (!existingRule) return false
         const existingAuthKey = existingRule.auth_key ? decrypt(existingRule.auth_key, FALLBACK_KEYS) : ''
         const existingChainStr = existingRule.priority_chain ? decrypt(existingRule.priority_chain, FALLBACK_KEYS) : ''
@@ -300,6 +300,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
             (existingWebhookUrl || null) === (webhookUrl || null) &&
             (notifyEnabled == null || (existingRule.notify_enabled ?? null) === (notifyEnabled ? 1 : 0)) &&
             (disableChainOnOutage == null || (existingRule.outage_disables_chain ?? null) === (disableChainOnOutage ? 1 : 0)) &&
+            (externalAddonManagement == null || (existingRule.external_addon_management ?? null) === (externalAddonManagement ? 1 : 0)) &&
             !!existingRule.is_active === !!is_active &&
             !!existingRule.is_automatic === !!is_automatic &&
             (existingRule.cooldown_ms ?? null) === (cooldown_ms ?? null) &&
@@ -308,7 +309,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
             JSON.stringify(normCustomChecks(existingCustomCheckUrls)) === JSON.stringify(normCustomChecks(customCheckUrls))
     }
 
-    async function upsertRuleRecord({ id, accountId, name, authKey, priorityChain, activeUrl, addonList, webhookUrl, notifyEnabled, disableChainOnOutage, is_active, is_automatic, cooldown_ms, messageTemplate, platform, connectionId, customCheckUrls, connectionGeneration }, existingRule, authUser, preserveEngineOwned = false, conn = db) {
+    async function upsertRuleRecord({ id, accountId, name, authKey, priorityChain, activeUrl, addonList, webhookUrl, notifyEnabled, disableChainOnOutage, externalAddonManagement, is_active, is_automatic, cooldown_ms, messageTemplate, platform, connectionId, customCheckUrls, connectionGeneration }, existingRule, authUser, preserveEngineOwned = false, conn = db) {
         const effectivePlatform = (platform || 'stremio').toLowerCase()
         const encryptedAuthKey = authKey ? encrypt(authKey, PRIMARY_KEY) : null
         const encryptedChain = encrypt(JSON.stringify(priorityChain), PRIMARY_KEY)
@@ -323,6 +324,8 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
         const notifyEnabledCol = notifyEnabled == null ? null : (notifyEnabled ? 1 : 0)
         // Same convention: NULL (older client) keeps the stored setting; a stored NULL means on.
         const outageDisablesChainCol = disableChainOnOutage == null ? null : (disableChainOnOutage ? 1 : 0)
+        // NULL (older client) keeps the stored setting; a stored NULL means off.
+        const externalAddonManagementCol = externalAddonManagement == null ? null : (externalAddonManagement ? 1 : 0)
         const customCheckNormArr = normCustomChecks(customCheckUrls)
         const encryptedCustomChecks = customCheckNormArr.length > 0 ? encrypt(JSON.stringify(customCheckNormArr), PRIMARY_KEY) : null
         const now = Date.now()
@@ -331,8 +334,8 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
 
         if (db.type === 'postgres') {
             await saveDb.run(`
-                INSERT INTO autopilot_rules (id, account_id, name, auth_key, priority_chain, addon_list, active_url, webhook_url, notify_enabled, is_active, is_automatic, updated_at, cooldown_ms, message_template, owner_sync_user, platform, connection_id, custom_check_urls, edited_at, connection_generation, outage_disables_chain)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                INSERT INTO autopilot_rules (id, account_id, name, auth_key, priority_chain, addon_list, active_url, webhook_url, notify_enabled, is_active, is_automatic, updated_at, cooldown_ms, message_template, owner_sync_user, platform, connection_id, custom_check_urls, edited_at, connection_generation, outage_disables_chain, external_addon_management)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
                 ON CONFLICT (id) DO UPDATE SET
                     name = EXCLUDED.name,
                     auth_key = EXCLUDED.auth_key,
@@ -343,6 +346,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                     webhook_url = EXCLUDED.webhook_url,
                     notify_enabled = COALESCE(EXCLUDED.notify_enabled, autopilot_rules.notify_enabled),
                     outage_disables_chain = COALESCE(EXCLUDED.outage_disables_chain, autopilot_rules.outage_disables_chain),
+                    external_addon_management = COALESCE(EXCLUDED.external_addon_management, autopilot_rules.external_addon_management),
                     is_active = EXCLUDED.is_active,
                     is_automatic = EXCLUDED.is_automatic,
                     updated_at = ${nextRuleVersion('EXCLUDED.updated_at', 'autopilot_rules.updated_at')},
@@ -365,6 +369,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                     autopilot_rules.webhook_url IS DISTINCT FROM EXCLUDED.webhook_url OR
                     (EXCLUDED.notify_enabled IS NOT NULL AND autopilot_rules.notify_enabled IS DISTINCT FROM EXCLUDED.notify_enabled) OR
                     (EXCLUDED.outage_disables_chain IS NOT NULL AND autopilot_rules.outage_disables_chain IS DISTINCT FROM EXCLUDED.outage_disables_chain) OR
+                    (EXCLUDED.external_addon_management IS NOT NULL AND autopilot_rules.external_addon_management IS DISTINCT FROM EXCLUDED.external_addon_management) OR
                     autopilot_rules.is_active IS DISTINCT FROM EXCLUDED.is_active OR
                     autopilot_rules.is_automatic IS DISTINCT FROM EXCLUDED.is_automatic OR
                     autopilot_rules.cooldown_ms IS DISTINCT FROM EXCLUDED.cooldown_ms OR
@@ -373,11 +378,11 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                     autopilot_rules.connection_id IS DISTINCT FROM EXCLUDED.connection_id OR
                     autopilot_rules.connection_generation IS DISTINCT FROM EXCLUDED.connection_generation OR
                     autopilot_rules.custom_check_urls IS DISTINCT FROM EXCLUDED.custom_check_urls)
-            `, [id, accountId, name, encryptedAuthKey, encryptedChain, encryptedAddonList, encryptedActiveUrl, encryptedWebhookUrl, notifyEnabledCol, is_active ? 1 : 0, is_automatic ? 1 : 0, now, cooldown_ms, messageTemplate || null, resolvedOwner, effectivePlatform, connectionId || null, encryptedCustomChecks, now, connectionId ? connectionGeneration || null : null, outageDisablesChainCol])
+            `, [id, accountId, name, encryptedAuthKey, encryptedChain, encryptedAddonList, encryptedActiveUrl, encryptedWebhookUrl, notifyEnabledCol, is_active ? 1 : 0, is_automatic ? 1 : 0, now, cooldown_ms, messageTemplate || null, resolvedOwner, effectivePlatform, connectionId || null, encryptedCustomChecks, now, connectionId ? connectionGeneration || null : null, outageDisablesChainCol, externalAddonManagementCol])
         } else {
             await saveDb.run(`
-                INSERT INTO autopilot_rules (id, account_id, name, auth_key, priority_chain, addon_list, active_url, webhook_url, notify_enabled, is_active, is_automatic, updated_at, cooldown_ms, message_template, owner_sync_user, platform, connection_id, custom_check_urls, edited_at, connection_generation, outage_disables_chain)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                INSERT INTO autopilot_rules (id, account_id, name, auth_key, priority_chain, addon_list, active_url, webhook_url, notify_enabled, is_active, is_automatic, updated_at, cooldown_ms, message_template, owner_sync_user, platform, connection_id, custom_check_urls, edited_at, connection_generation, outage_disables_chain, external_addon_management)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     auth_key = excluded.auth_key,
@@ -388,6 +393,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                     webhook_url = excluded.webhook_url,
                     notify_enabled = COALESCE(excluded.notify_enabled, autopilot_rules.notify_enabled),
                     outage_disables_chain = COALESCE(excluded.outage_disables_chain, autopilot_rules.outage_disables_chain),
+                    external_addon_management = COALESCE(excluded.external_addon_management, autopilot_rules.external_addon_management),
                     is_active = excluded.is_active,
                     is_automatic = excluded.is_automatic,
                     updated_at = ${nextRuleVersion('excluded.updated_at', 'autopilot_rules.updated_at')},
@@ -410,6 +416,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                     COALESCE(autopilot_rules.webhook_url, '') != COALESCE(excluded.webhook_url, '') OR
                     (excluded.notify_enabled IS NOT NULL AND autopilot_rules.notify_enabled IS NOT excluded.notify_enabled) OR
                     (excluded.outage_disables_chain IS NOT NULL AND autopilot_rules.outage_disables_chain IS NOT excluded.outage_disables_chain) OR
+                    (excluded.external_addon_management IS NOT NULL AND autopilot_rules.external_addon_management IS NOT excluded.external_addon_management) OR
                     autopilot_rules.is_active != excluded.is_active OR
                     autopilot_rules.is_automatic != excluded.is_automatic OR
                     COALESCE(autopilot_rules.cooldown_ms, 0) != COALESCE(excluded.cooldown_ms, 0) OR
@@ -418,7 +425,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                     autopilot_rules.connection_id IS NOT excluded.connection_id OR
                     autopilot_rules.connection_generation IS NOT excluded.connection_generation OR
                     COALESCE(autopilot_rules.custom_check_urls, '') != COALESCE(excluded.custom_check_urls, ''))
-            `, [id, accountId, name, encryptedAuthKey, encryptedChain, encryptedAddonList, encryptedActiveUrl, encryptedWebhookUrl, notifyEnabledCol, is_active ? 1 : 0, is_automatic ? 1 : 0, now, cooldown_ms, messageTemplate || null, resolvedOwner, effectivePlatform, connectionId || null, encryptedCustomChecks, now, connectionId ? connectionGeneration || null : null, outageDisablesChainCol])
+            `, [id, accountId, name, encryptedAuthKey, encryptedChain, encryptedAddonList, encryptedActiveUrl, encryptedWebhookUrl, notifyEnabledCol, is_active ? 1 : 0, is_automatic ? 1 : 0, now, cooldown_ms, messageTemplate || null, resolvedOwner, effectivePlatform, connectionId || null, encryptedCustomChecks, now, connectionId ? connectionGeneration || null : null, outageDisablesChainCol, externalAddonManagementCol])
         }
 
         const saved = await conn.get('SELECT account_id, owner_sync_user, updated_at FROM autopilot_rules WHERE id = $1', [id])
@@ -675,7 +682,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
     }
 
     fastify.post('/api/autopilot/sync', { bodyLimit: AUTOPILOT_BODY_LIMIT, config: { rateLimit: { max: 30, timeWindow: '1 minute', keyGenerator: (req) => 'apsync:' + req.ip } } }, async (request, reply) => {
-        let { id, accountId, name, authKey, connectionId, platform, priorityChain, activeUrl, is_active, is_automatic, addonList, webhookUrl, notifyEnabled, disableChainOnOutage, cooldown_ms, messageTemplate, customCheckUrls, connectionGeneration } = request.body
+        let { id, accountId, name, authKey, connectionId, platform, priorityChain, activeUrl, is_active, is_automatic, addonList, webhookUrl, notifyEnabled, disableChainOnOutage, externalAddonManagement, cooldown_ms, messageTemplate, customCheckUrls, connectionGeneration } = request.body
         const connectionGenerationToken = readConnectionGeneration(connectionGeneration)
         const start = Date.now()
         trace('autopilot', 'sync.start', { ruleId: id, accountId })
@@ -697,7 +704,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                 return { error: ACCOUNT_DELETED_ERROR }
             }
 
-            const existingRule = await conn.get('SELECT account_id, auth_key, priority_chain, addon_list, active_url, webhook_url, notify_enabled, outage_disables_chain, is_active, is_automatic, cooldown_ms, message_template, name, owner_sync_user, custom_check_urls, platform, connection_id, connection_generation FROM autopilot_rules WHERE id = $1', [id])
+            const existingRule = await conn.get('SELECT account_id, auth_key, priority_chain, addon_list, active_url, webhook_url, notify_enabled, outage_disables_chain, external_addon_management, is_active, is_automatic, cooldown_ms, message_template, name, owner_sync_user, custom_check_urls, platform, connection_id, connection_generation FROM autopilot_rules WHERE id = $1', [id])
 
             if (existingRule && existingRule.owner_sync_user && existingRule.owner_sync_user !== authUser) {
                 reply.status(403);
@@ -733,7 +740,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                 activeUrl = engineOwnedSyncFieldsResult.activeUrl
             }
 
-            const rulePayload = { authKey, priorityChain, addonList, activeUrl, webhookUrl, notifyEnabled, disableChainOnOutage, is_active, is_automatic, cooldown_ms, messageTemplate, name, customCheckUrls }
+            const rulePayload = { authKey, priorityChain, addonList, activeUrl, webhookUrl, notifyEnabled, disableChainOnOutage, externalAddonManagement, is_active, is_automatic, cooldown_ms, messageTemplate, name, customCheckUrls }
 
             try {
                 const isEqual = await checkPlaintextEqual(existingRule, rulePayload)
@@ -794,7 +801,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                 results.push({ id: ruleData.id || null, ok: false, error: ruleLimited.error, retryAfterMs: ruleLimited.retryAfterMs })
                 continue
             }
-            let { id, accountId, name, authKey, connectionId, platform, priorityChain, activeUrl, is_active, is_automatic, addonList, webhookUrl, notifyEnabled, disableChainOnOutage, cooldown_ms, messageTemplate, customCheckUrls, connectionGeneration } = ruleData
+            let { id, accountId, name, authKey, connectionId, platform, priorityChain, activeUrl, is_active, is_automatic, addonList, webhookUrl, notifyEnabled, disableChainOnOutage, externalAddonManagement, cooldown_ms, messageTemplate, customCheckUrls, connectionGeneration } = ruleData
             const connectionGenerationToken = readConnectionGeneration(connectionGeneration)
 
             const validationError = await validateRulePayload({ id, accountId, authKey, connectionId, priorityChain, activeUrl, addonList, customCheckUrls })
@@ -809,7 +816,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                 }
 
                 try {
-                    const existingRule = await conn.get('SELECT account_id, auth_key, priority_chain, addon_list, active_url, webhook_url, notify_enabled, outage_disables_chain, is_active, is_automatic, cooldown_ms, message_template, name, owner_sync_user, custom_check_urls, platform, connection_id, connection_generation FROM autopilot_rules WHERE id = $1', [id])
+                    const existingRule = await conn.get('SELECT account_id, auth_key, priority_chain, addon_list, active_url, webhook_url, notify_enabled, outage_disables_chain, external_addon_management, is_active, is_automatic, cooldown_ms, message_template, name, owner_sync_user, custom_check_urls, platform, connection_id, connection_generation FROM autopilot_rules WHERE id = $1', [id])
 
                     if (existingRule && existingRule.owner_sync_user !== authUser) {
                         results.push({ id, ok: false, error: 'Forbidden' })
@@ -838,7 +845,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                         activeUrl = engineOwned.activeUrl
                     }
 
-                    const rulePayload = { authKey, priorityChain, addonList, activeUrl, webhookUrl, notifyEnabled, disableChainOnOutage, is_active, is_automatic, cooldown_ms, messageTemplate, name, customCheckUrls }
+                    const rulePayload = { authKey, priorityChain, addonList, activeUrl, webhookUrl, notifyEnabled, disableChainOnOutage, externalAddonManagement, is_active, is_automatic, cooldown_ms, messageTemplate, name, customCheckUrls }
 
                     try {
                         const isEqual = await checkPlaintextEqual(existingRule, rulePayload)
