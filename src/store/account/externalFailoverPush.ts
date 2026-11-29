@@ -7,6 +7,23 @@ import type { AddonDescriptor } from '@/types/addon'
 import { triggerSync } from '@/lib/sync-trigger'
 import { fingerprintAddonList } from '@/lib/addon-fingerprint'
 
+// One external push at a time per account. Each push reads the source and then writes
+// it, so two concurrent pushes could each plan from a read taken before the other's write
+// and drop that write's change (e.g. two quick installs: the second plans from a read
+// without the first addon and removes it). Queued pushes plan only after the previous
+// one has landed.
+const pushQueues = new Map<string, Promise<unknown>>()
+
+export function runExternalPush<T>(accountId: string, run: () => Promise<T>): Promise<T> {
+    const prev = pushQueues.get(accountId) ?? Promise.resolve()
+    const next = prev.catch(() => { }).then(run)
+    pushQueues.set(accountId, next)
+    next.finally(() => {
+        if (pushQueues.get(accountId) === next) pushQueues.delete(accountId)
+    }).catch(() => { })
+    return next
+}
+
 /**
  * The list to push for an AIOManager edit (`previous` -> `intended`) on an externally
  * managed account: the edit applied onto a fresh read of the source of truth, so a change
@@ -65,13 +82,22 @@ export async function planExternalPushFromBaseline(account: Account, intended: A
     return planned
 }
 
-export async function backgroundSyncExternal(
+export function backgroundSyncExternal(
     accountId: string,
     account: Account,
     updatedAddons: AddonDescriptor[],
     options?: { allowCollectionShrink?: boolean },
     _trigger = 'unknown',
     _isAutopilot = false
+): Promise<void> {
+    return runExternalPush(accountId, () => pushExternalEdit(accountId, account, updatedAddons, options))
+}
+
+async function pushExternalEdit(
+    accountId: string,
+    account: Account,
+    updatedAddons: AddonDescriptor[],
+    options?: { allowCollectionShrink?: boolean },
 ) {
     // Fetch-patch-push for every edit: the edit (account.addons -> updatedAddons) is applied
     // onto the live source list instead of pushing the hub's possibly stale copy.
@@ -86,10 +112,12 @@ export async function backgroundSyncExternal(
     // Push updatedAddons to ALL connections (including SoT)
     const promises: Promise<void>[] = []
 
+    let allLanded = true
     const { pushToConnections } = await import('./accountAddonOps')
     promises.push(
         pushToConnections(accountId, { addons: updatedAddons, allowCollectionShrink: options?.allowCollectionShrink, externalPlanned: true })
-            .catch(err => console.error('[ExternalFailoverPush] Failed to push to connections:', err))
+            .then(ok => { if (ok === false) allLanded = false })
+            .catch(err => { allLanded = false; console.error('[ExternalFailoverPush] Failed to push to connections:', err) })
     )
 
     // Stremio: every enabled login bound to the account, each with its own sealed key
@@ -102,13 +130,16 @@ export async function backgroundSyncExternal(
                 allowCollectionShrink: options?.allowCollectionShrink,
             })
             for (const failure of result.failed) {
+                allLanded = false
                 console.error(`[ExternalFailoverPush] Push to Stremio login ${failure.connectionId} failed:`, failure.error)
             }
-        })().catch(err => console.error('[ExternalFailoverPush] Failed to push to Stremio:', err))
+        })().catch(err => { allLanded = false; console.error('[ExternalFailoverPush] Failed to push to Stremio:', err) })
     )
 
     await Promise.all(promises)
-    if (planned) setExternalBaseline(accountId, updatedAddons)
+    // Only a list that reached every target becomes the baseline; after a failed write the
+    // old baseline keeps the edit pending, so the next push still carries it.
+    if (planned && allLanded) setExternalBaseline(accountId, updatedAddons)
 
     triggerSync()
 }

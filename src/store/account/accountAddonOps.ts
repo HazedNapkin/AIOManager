@@ -136,7 +136,7 @@ async function pushNuvio(conn: Connection, addons: AddonDescriptor[], accountId:
 }
 
 // Hydra (CORS-fragile against arbitrary servers) + any client-side failure fall back to the server.
-async function serverReconcile(accountId: string, account: Account, connections: Connection[], options: { addons?: AddonDescriptor[]; allowCollectionShrink?: boolean; ownership?: SyncOwnership; signal?: AbortSignal } = {}) {
+async function serverReconcile(accountId: string, account: Account, connections: Connection[], options: { addons?: AddonDescriptor[]; allowCollectionShrink?: boolean; ownership?: SyncOwnership; signal?: AbortSignal } = {}): Promise<boolean> {
     try {
         const { triggerReconciliation } = await import('@/api/connection')
         assertLive(options.ownership, options.signal)
@@ -174,18 +174,21 @@ async function serverReconcile(accountId: string, account: Account, connections:
                 href: `/account/${encodeURIComponent(accountId)}`,
             })
         }
+        return failures.length === 0
     } catch (e) {
-        if ((options.ownership && !options.ownership.current()) || options.signal?.aborted) return
+        if ((options.ownership && !options.ownership.current()) || options.signal?.aborted) return false
         toast({
             title: 'Connection sync failed',
             description: e instanceof Error ? e.message : 'One or more connections could not be updated.',
             variant: 'destructive',
             href: `/account/${encodeURIComponent(accountId)}`,
         })
+        return false
     }
 }
 
-export async function pushToConnections(accountId: string, options: { addons?: AddonDescriptor[]; allowCollectionShrink?: boolean; ownership?: SyncOwnership; skipPlatforms?: string[]; signal?: AbortSignal; externalPlanned?: boolean } = {}) {
+// Resolves false when a write to an eligible connection failed (true or void otherwise).
+export async function pushToConnections(accountId: string, options: { addons?: AddonDescriptor[]; allowCollectionShrink?: boolean; ownership?: SyncOwnership; skipPlatforms?: string[]; signal?: AbortSignal; externalPlanned?: boolean } = {}): Promise<boolean | void> {
     const ownership = options.ownership
     // A cancelled deploy batch stops the fan-out at the same points a lost ownership does.
     const stopped = () => !!options.signal?.aborted
@@ -196,14 +199,24 @@ export async function pushToConnections(accountId: string, options: { addons?: A
     const eligible = (account?.connections || []).filter(c => c.enabled && isSyncEligibleConnection(c) && !skipPlatforms?.includes(c.platform))
     if (!account || eligible.length === 0) return
 
-    let sourceAddons = options.addons ?? account.addons ?? []
+    const sourceAddons = options.addons ?? account.addons ?? []
     // External addon management: a push with no explicit edit of its own (deploy, canonical
     // fold, re-enabled connection, profile swap) is applied onto a fresh source read from the
     // last list confirmed there, so it cannot revert a change made on the source meanwhile.
+    // It runs in the account's external push queue and records the baseline once it lands.
     if (account.allowExternalAddonManagement && !options.externalPlanned) {
-        const { planExternalPushFromBaseline } = await import('./externalFailoverPush')
-        sourceAddons = await planExternalPushFromBaseline(account, sourceAddons)
-        if (stopped() || (ownership && !ownership.current())) return
+        const { runExternalPush, planExternalPushFromBaseline } = await import('./externalFailoverPush')
+        return runExternalPush(accountId, async () => {
+            const fresh = getAccountById(store.getState().accounts, accountId) ?? account
+            const planned = await planExternalPushFromBaseline(fresh, options.addons ?? fresh.addons ?? [])
+            if (stopped() || (ownership && !ownership.current())) return
+            const ok = await pushToConnections(accountId, { ...options, addons: planned, externalPlanned: true })
+            if (ok !== false && !stopped() && (!ownership || ownership.current())) {
+                const { setExternalBaseline } = await import('@/lib/external-baseline')
+                setExternalBaseline(accountId, planned)
+            }
+            return ok
+        })
     }
     const enabledAddons = sourceAddons.filter(a => a?.flags?.enabled !== false)
     // Per-connection destination projection: each eligible connection receives its
@@ -269,7 +282,7 @@ export async function pushToConnections(accountId: string, options: { addons?: A
             await pushNuvio(conn, payload, accountId, account.activeProfileId, ownership, options.signal)
             setStatus(conn.id, 'active')
         } catch (err) {
-            if (stopped() || (ownership && !ownership.current())) return
+            if (stopped() || (ownership && !ownership.current())) return false
             const msg = err instanceof Error ? err.message : 'Connection sync failed'
             trace('push', 'connection-error', { accountId, platform: conn.platform, connId: conn.id, auth: isAuthError(err), error: msg })
             if (isAuthError(err)) {
@@ -292,15 +305,14 @@ export async function pushToConnections(accountId: string, options: { addons?: A
         })
     }
 
+    let serverOk = true
     if (serverConnections.length > 0) {
         // The server reconciler projects each connection's destination policy itself (twin module).
         if (stopped()) return
-        await serverReconcile(accountId, account, serverConnections, { addons: sourceAddons, allowCollectionShrink: options.allowCollectionShrink, ownership, signal: options.signal })
+        serverOk = await serverReconcile(accountId, account, serverConnections, { addons: sourceAddons, allowCollectionShrink: options.allowCollectionShrink, ownership, signal: options.signal })
     }
-    if (account.allowExternalAddonManagement) {
-        const { setExternalBaseline } = await import('@/lib/external-baseline')
-        setExternalBaseline(accountId, sourceAddons)
-    }
+    // A non-auth Nuvio failure fell back to the server above, so it landed iff the server write did.
+    return serverOk && authFailures === 0
 }
 
 function backgroundSync(accountId: string, account: Account, updatedAddons: AddonDescriptor[], options?: { allowCollectionShrink?: boolean }, trigger = 'unknown', isAutopilot = false) {
@@ -348,7 +360,7 @@ function backgroundSync(accountId: string, account: Account, updatedAddons: Addo
         )
     }
 
-    promises.push(pushToConnections(accountId, { addons: updatedAddons, allowCollectionShrink: options?.allowCollectionShrink }).catch(err => { console.error('Failed to push to connections:', err) }))
+    promises.push(pushToConnections(accountId, { addons: updatedAddons, allowCollectionShrink: options?.allowCollectionShrink }).then(() => { }).catch(err => { console.error('Failed to push to connections:', err) }))
 
     Promise.all(promises).finally(() => {
         triggerSync()
