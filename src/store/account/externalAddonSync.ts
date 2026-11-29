@@ -6,7 +6,11 @@ import { fetchConnectionToken } from '@/api/connection'
 import { nuvioDriverFor } from '@/lib/drivers/factory'
 import type { AddonDescriptor } from '@/types/addon'
 import { normalizeAddonUrl } from '@/lib/utils'
-import { reconcileTombstones } from '@/lib/addon-tombstones'
+import { addTombstones, reconcileTombstones, restoreAddonDeletions } from '@/lib/addon-tombstones'
+import { determineSourceOfTruth, mergeWithReAnchoring, type SoT } from '@/lib/external-addon-merge'
+import { setExternalBaseline } from '@/lib/external-baseline'
+import { setPendingPush, setPendingResurrectedCount } from '@/lib/sync/pending-push'
+import { syncManager } from '@/lib/sync/syncManager'
 import { fetchAddonManifest } from '@/api/addons'
 import { getEffectiveManifest } from '@/lib/addon-utils'
 import type { AccountStore } from '@/store/accountStore'
@@ -19,7 +23,7 @@ async function getStore(): Promise<StoreRef> {
     return useAccountStore
 }
 
-export type SoT = { type: 'stremio-native' } | { type: 'connection'; conn: Connection }
+export { determineSourceOfTruth, type SoT }
 
 /** A native Stremio login (own sealed authKey) - not a hydra-outbound push target. */
 function isNativeStremioLogin(c: Connection): boolean {
@@ -31,27 +35,6 @@ function sotStremioLoginId(account: Account, sot: SoT): string | undefined {
     if (sot.type === 'connection' && isNativeStremioLogin(sot.conn)) return sot.conn.id
     if (sot.type === 'stremio-native' || sot.conn.platform === 'stremio') return getStremioConnection(account)?.id
     return undefined
-}
-
-export function determineSourceOfTruth(account: Account): SoT | null {
-    if (account.sourceOfTruth) {
-        if (account.sourceOfTruth === 'stremio-native' && getStremioAuthKey(account)) return { type: 'stremio-native' }
-        const conn = account.connections?.find(c => c.enabled && c.platform !== 'realstream' && c.id === account.sourceOfTruth)
-        if (conn) return { type: 'connection', conn }
-    }
-
-    const nuvioConn = account.connections?.find(c => c.enabled && c.platform === 'nuvio')
-    if (nuvioConn) return { type: 'connection', conn: nuvioConn }
-    
-    const stremioConn = getStremioConnection(account)
-    if (stremioConn?.enabled) return { type: 'connection', conn: stremioConn }
-    
-    if (getStremioAuthKey(account)) return { type: 'stremio-native' }
-    
-    const otherConn = account.connections?.find(c => c.enabled)
-    if (otherConn) return { type: 'connection', conn: otherConn }
-    
-    return null
 }
 
 export async function fetchSoTAddons(account: Account, sot: SoT, forceRefresh: boolean): Promise<AddonDescriptor[]> {
@@ -83,69 +66,6 @@ export async function fetchSoTAddons(account: Account, sot: SoT, forceRefresh: b
         }
         throw new Error(`Unsupported SoT platform: ${(conn as Connection).platform}`)
     }
-}
-
-function mergeWithReAnchoring(localAddons: AddonDescriptor[], sotAddons: AddonDescriptor[], protectedUrls: Set<string>): AddonDescriptor[] {
-    const sotList = [...sotAddons]
-    const anchoredAddons = new Map<string, AddonDescriptor[]>()
-    let currentAnchor = ''
-
-    for (const a of localAddons) {
-        const url = normalizeAddonUrl(a.transportUrl)
-        const isProtected = protectedUrls.has(url) || a.flags?.protected
-        const isMissingFromSoT = !sotList.some(s => normalizeAddonUrl(s.transportUrl) === url)
-
-        if (isMissingFromSoT && (a.flags?.enabled === false || isProtected)) {
-            const list = anchoredAddons.get(currentAnchor) || []
-            list.push(a)
-            anchoredAddons.set(currentAnchor, list)
-        } else if (!isMissingFromSoT) {
-            currentAnchor = url
-        }
-    }
-
-    const result: AddonDescriptor[] = []
-    
-    if (anchoredAddons.has('')) {
-        const toAdd = anchoredAddons.get('')!
-        for (const a of toAdd) {
-            if (!result.some(s => normalizeAddonUrl(s.transportUrl) === normalizeAddonUrl(a.transportUrl)) &&
-                !sotList.some(s => normalizeAddonUrl(s.transportUrl) === normalizeAddonUrl(a.transportUrl))) {
-                result.push(a)
-            }
-        }
-    }
-
-    for (const sa of sotList) {
-        const existingLocal = localAddons.find(l => normalizeAddonUrl(l.transportUrl) === normalizeAddonUrl(sa.transportUrl))
-        if (existingLocal) {
-             // Cache Local State & Merge & Restore:
-             // Preserve aiomanager-specific metadata (specifically the protected boolean flag)
-             result.push({ 
-                 ...existingLocal, 
-                 flags: { 
-                     ...existingLocal.flags,
-                     ...sa.flags,
-                     protected: existingLocal.flags?.protected 
-                 } 
-             })
-        } else {
-             result.push(sa)
-        }
-        
-        const anchorUrl = normalizeAddonUrl(sa.transportUrl)
-        if (anchoredAddons.has(anchorUrl)) {
-            const toAdd = anchoredAddons.get(anchorUrl)!
-            for (const a of toAdd) {
-                if (!result.some(s => normalizeAddonUrl(s.transportUrl) === normalizeAddonUrl(a.transportUrl)) &&
-                    !sotList.some(s => normalizeAddonUrl(s.transportUrl) === normalizeAddonUrl(a.transportUrl))) {
-                    result.push(a)
-                }
-            }
-        }
-    }
-
-    return result
 }
 
 const phantomDebounceCache = new Map<string, { missingUrls: string[], timestamp: number }>()
@@ -199,6 +119,10 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
     }
     
     phantomDebounceCache.delete(id)
+
+    // A removal AIOManager is still pushing must not be read back in from the source.
+    const liveSoT = sotAddons.filter(a => !syncManager.isPendingRemoval(id, a.transportUrl))
+    sotAddons.splice(0, sotAddons.length, ...liveSoT)
     
     // Fetch manifests for new addons
     for (let i = 0; i < sotAddons.length; i++) {
@@ -227,14 +151,47 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
         (protectedUrls.has(normalizeAddonUrl(a.transportUrl)) || a.flags?.protected)
     )
     
+    // Upstream marks pending pushes and stamps per-connection health on its own sync path;
+    // an externally managed account writes on every sync, so nothing is left pending.
+    setPendingPush(id, [])
+    setPendingResurrectedCount(id, 0)
+    const syncNow = Date.now()
+    const stampConnections = (acc: Account): Account['connections'] => acc.connections?.map(c =>
+        c.enabled && sot.type === 'connection' && c.id === sot.conn.id ? { ...c, lastSync: syncNow, status: 'active' as const, lastError: undefined } : c)
+
     if (!addonsChanged && !protectedAddonRestored) {
+        setExternalBaseline(id, account.addons)
+        const stamped = { ...account, connections: stampConnections(account), status: 'active' as const, lastSync: new Date() }
+        const accounts = store.getState().accounts.map((acc) => (acc.id === id ? stamped : acc))
+        store.setState({ accounts })
+        persistAccounts(accounts)
         return { changed: false, authKeyRefreshed: false }
     }
-    
-    const updatedAccount = {
+
+    // An addon the source removed (an auto-updater replacing a version, a removal in the
+    // platform's own app) is tombstoned like an AIOManager removal, so another device's
+    // copy or the cloud blob cannot bring it back. An addon the source (re)installs lifts
+    // its tombstone as an explicit install would, so the reinstall survives cloud merges.
+    const finalKeys = new Set(finalAddons.map(a => normalizeAddonUrl(a.transportUrl)))
+    const removedBySource = account.addons
+        .filter(a => !finalKeys.has(normalizeAddonUrl(a.transportUrl)))
+        .map(a => a.transportUrl)
+    const restored = restoreAddonDeletions(account.deletedAddons, account.restoredAddons, finalAddons)
+    const deletedAddons = reconcileTombstones(
+        removedBySource.length > 0 ? addTombstones(restored.deletedAddons, removedBySource, Date.now(), restored.restoredAddons) : restored.deletedAddons,
+        finalAddons,
+    )
+
+    const updatedAccount: Account = {
         ...account,
         addons: finalAddons,
-        deletedAddons: reconcileTombstones(account.deletedAddons, finalAddons),
+        deletedAddons,
+        restoredAddons: restored.restoredAddons,
+        profiles: account.activeProfileId && account.profiles
+            ? account.profiles.map(p => p.id === account.activeProfileId ? { ...p, addons: structuredClone(finalAddons) } : p)
+            : account.profiles,
+        connections: stampConnections(account),
+        status: 'active',
         lastSync: new Date()
     }
     
@@ -244,6 +201,12 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
     
     const { useAddonStore } = await import('@/store/addonStore')
     await useAddonStore.getState().syncAccountState(id, getStremioAuthKey(updatedAccount), finalAddons).catch(e => { console.error(e) })
+
+    if (removedBySource.length > 0) {
+        const { queueAddonActionDeletes, addonDeleteAcks } = await import('./addonActions')
+        const { captureSyncOwnership } = await import('@/store/sync-store-helpers')
+        queueAddonActionDeletes(id, addonDeleteAcks(deletedAddons, removedBySource), captureSyncOwnership())
+    }
     
     if (!useAuthStore.getState().encryptionKey) return { changed: true, authKeyRefreshed: false }
     
@@ -282,5 +245,6 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
         console.warn('[ExternalAddonSync] Push to Stremio failed', e)
     }
     
+    setExternalBaseline(id, finalAddons)
     return { changed: true, authKeyRefreshed: false }
 }

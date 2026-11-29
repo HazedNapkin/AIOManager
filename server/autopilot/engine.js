@@ -17,6 +17,7 @@ import { createScheduler } from './v1/scheduler.js'
 import { createConnectionRetry } from './v1/connection-retry.js'
 import { scrubUrls } from './v1/url-ref.js'
 import { autopilotTripwire, guardFetch, guardProvider } from './write-tripwire.js'
+import { withExternalManagement } from './v1/external-management.js'
 
 export { stableStringify, addonListChanged, runFullRuleUpdate } from './v1/commit.js'
 export { RULE_SKIP_REASONS, evaluateRuleSkip, resolveRuleSkipReason } from './v1/failover-evaluate.js'
@@ -34,7 +35,7 @@ export function createAutopilotEngine(fastify, rawReconciler = null, deps = {}) 
     autopilotTripwire.attachLogger(fastify.log)
 
     const stremioDriver = guardProvider(deps.stremioDriver ?? createStremioDriver(), STREMIO_READS)
-    const reconciler = guardProvider(rawReconciler, RECONCILER_READS)
+    const reconciler = withExternalManagement(guardProvider(rawReconciler, RECONCILER_READS), deps.isExternallyManagedAccount)
 
     const RULE_RUNTIME_TTL_MS = 24 * 60 * 60 * 1000
     const MAX_RULE_RUNTIME_ENTRIES = 100000

@@ -1,8 +1,69 @@
 import { type Account } from '@/types/account'
 import { determineSourceOfTruth, fetchSoTAddons } from './externalAddonSync'
 import { normalizeAddonUrl } from '@/lib/utils'
+import { patchOntoSource } from '@/lib/external-addon-merge'
+import { getExternalBaseline, setExternalBaseline } from '@/lib/external-baseline'
 import type { AddonDescriptor } from '@/types/addon'
 import { triggerSync } from '@/lib/sync-trigger'
+import { fingerprintAddonList } from '@/lib/addon-fingerprint'
+
+/**
+ * The list to push for an AIOManager edit (`previous` -> `intended`) on an externally
+ * managed account: the edit applied onto a fresh read of the source of truth, so a change
+ * made on the source since AIOManager last saw it (an auto-updater swapping an addon
+ * version, a toggle in the platform's own app) is never reverted by the push.
+ * Returns null when the source cannot be read; the caller decides the fallback.
+ */
+export async function planExternalPush(account: Account, previous: AddonDescriptor[], intended: AddonDescriptor[]): Promise<AddonDescriptor[] | null> {
+    const sot = determineSourceOfTruth(account)
+    if (!sot) return null
+    let sotAddons: AddonDescriptor[]
+    try {
+        sotAddons = await fetchSoTAddons(account, sot, true)
+    } catch (e) {
+        console.warn('[ExternalAddonSync] Source read before push failed', e)
+        return null
+    }
+    // An empty read is indistinguishable from a failed one; never patch onto nothing.
+    if (sotAddons.length === 0) return null
+    const protectedUrls = new Set((account.protectedAddons || []).map(normalizeAddonUrl))
+    return patchOntoSource(previous, intended, sotAddons, protectedUrls)
+}
+
+/** Adopt a planned list into the hub when it differs from what the edit stored there. */
+async function adoptPlanned(accountId: string, stored: AddonDescriptor[], planned: AddonDescriptor[]): Promise<void> {
+    if (fingerprintAddonList(stored) === fingerprintAddonList(planned)) return
+    const { useAccountStore, persistAccounts } = await import('@/store/accountStore')
+    const state = useAccountStore.getState()
+    const current = state.accounts.find(a => a.id === accountId)
+    // Only replace the list the edit stored; a newer edit that landed meanwhile wins.
+    if (!current || fingerprintAddonList(current.addons) !== fingerprintAddonList(stored)) return
+    const updated: Account = {
+        ...current,
+        addons: planned,
+        profiles: current.activeProfileId && current.profiles
+            ? current.profiles.map(p => p.id === current.activeProfileId ? { ...p, addons: structuredClone(planned) } : p)
+            : current.profiles,
+    }
+    const accounts = state.accounts.map(a => (a.id === accountId ? updated : a))
+    useAccountStore.setState({ accounts })
+    persistAccounts(accounts)
+}
+
+/**
+ * Push for an externally managed account whose caller has no explicit edit to apply (a
+ * deploy, a canonical fold, a re-enabled connection): the change from the last list
+ * confirmed against the source to `intended` is applied onto a fresh source read.
+ * Returns `intended` unchanged when no baseline exists yet or the source cannot be read.
+ */
+export async function planExternalPushFromBaseline(account: Account, intended: AddonDescriptor[]): Promise<AddonDescriptor[]> {
+    const baseline = getExternalBaseline(account.id)
+    if (!baseline) return intended
+    const planned = await planExternalPush(account, baseline, intended)
+    if (!planned) return intended
+    await adoptPlanned(account.id, intended, planned)
+    return planned
+}
 
 export async function backgroundSyncExternal(
     accountId: string,
@@ -10,51 +71,16 @@ export async function backgroundSyncExternal(
     updatedAddons: AddonDescriptor[],
     options?: { allowCollectionShrink?: boolean },
     _trigger = 'unknown',
-    isAutopilot = false
+    _isAutopilot = false
 ) {
-    if (isAutopilot) {
-        // JIT Fetch-Patch-Push strategy
-        const sot = determineSourceOfTruth(account)
-        if (sot) {
-            try {
-                const sotAddons = await fetchSoTAddons(account, sot, true)
-                // Patch the missing/added ones based on updatedAddons
-                
-                // We know 'updatedAddons' is the AIOManager list after the autopilot toggle.
-                // We just need to find the diff (the addon that was toggled) and apply it to 'sotAddons'.
-                
-                const before = account.addons
-                const after = updatedAddons
-                
-                // Find what changed
-                const changedUrls = new Map<string, AddonDescriptor>()
-                for (const a of after) {
-                    const b = before.find(x => normalizeAddonUrl(x.transportUrl) === normalizeAddonUrl(a.transportUrl))
-                    if (!b || b.flags?.enabled !== a.flags?.enabled) {
-                        changedUrls.set(normalizeAddonUrl(a.transportUrl), a)
-                    }
-                }
-                
-                // Patch sotAddons
-                const finalSotAddons = sotAddons.map(sa => {
-                    const changed = changedUrls.get(normalizeAddonUrl(sa.transportUrl))
-                    if (changed) {
-                        return { ...sa, flags: changed.flags }
-                    }
-                    return sa
-                })
-                
-                // If autopilot turned ON an addon and it wasn't in sotAddons
-                for (const [url, addon] of changedUrls.entries()) {
-                    if (!finalSotAddons.some(sa => normalizeAddonUrl(sa.transportUrl) === url)) {
-                        finalSotAddons.push(addon)
-                    }
-                }
-                updatedAddons = finalSotAddons
-            } catch (e) {
-                console.warn('[ExternalFailoverPush] JIT fetch failed, falling back to pushing local state', e)
-            }
-        }
+    // Fetch-patch-push for every edit: the edit (account.addons -> updatedAddons) is applied
+    // onto the live source list instead of pushing the hub's possibly stale copy.
+    const planned = await planExternalPush(account, account.addons, updatedAddons)
+    if (planned) {
+        await adoptPlanned(accountId, updatedAddons, planned)
+        updatedAddons = planned
+    } else {
+        console.warn('[ExternalFailoverPush] Source read failed, pushing the local edit as is')
     }
 
     // Push updatedAddons to ALL connections (including SoT)
@@ -62,7 +88,7 @@ export async function backgroundSyncExternal(
 
     const { pushToConnections } = await import('./accountAddonOps')
     promises.push(
-        pushToConnections(accountId, { addons: updatedAddons, allowCollectionShrink: options?.allowCollectionShrink })
+        pushToConnections(accountId, { addons: updatedAddons, allowCollectionShrink: options?.allowCollectionShrink, externalPlanned: true })
             .catch(err => console.error('[ExternalFailoverPush] Failed to push to connections:', err))
     )
 
@@ -82,6 +108,7 @@ export async function backgroundSyncExternal(
     )
 
     await Promise.all(promises)
+    if (planned) setExternalBaseline(accountId, updatedAddons)
 
     triggerSync()
 }

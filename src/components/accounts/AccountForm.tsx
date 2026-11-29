@@ -199,8 +199,6 @@ export function AccountForm() {
     const stremioConn = account.connections?.find((c: any) => c.enabled && c.platform === 'stremio')
     if (stremioConn) return 'Stremio'
     if (getStremioAuthKey(account)) return 'Stremio'
-    const otherConn = account.connections?.find((c: any) => c.enabled)
-    if (otherConn) return capitalize(otherConn.platform)
     return 'None'
   }
 
@@ -1294,7 +1292,7 @@ export function AccountForm() {
                 {getStremioAuthKey(liveAccount || editingAccount || { authKey: authKey, addons: [], lastSync: new Date(), id: '', name: '', status: 'active' } as any) && (
                   <SelectItem value="stremio-native">Stremio (Native)</SelectItem>
                 )}
-                {((liveAccount || editingAccount)?.connections || []).filter(c => c.enabled && c.platform !== 'realstream').map(conn => (
+                {((liveAccount || editingAccount)?.connections || []).filter(c => c.enabled && (c.platform === 'nuvio' || c.platform === 'stremio')).map(conn => (
                   <SelectItem key={conn.id} value={conn.id}>{capitalize(conn.platform)} ({conn.credentials?.email || conn.credentials?.profileId || 'Connection'})</SelectItem>
                 ))}
               </SelectContent>
@@ -1792,7 +1790,7 @@ export function AccountForm() {
                       {getStremioAuthKey(liveAccount || editingAccount || { authKey: authKey, addons: [], lastSync: new Date(), id: '', name: '', status: 'active' } as any) && (
                         <SelectItem value="stremio-native">Stremio (Native)</SelectItem>
                       )}
-                      {((liveAccount || editingAccount)?.connections || []).filter(c => c.enabled && c.platform !== 'realstream').map(conn => (
+                      {((liveAccount || editingAccount)?.connections || []).filter(c => c.enabled && (c.platform === 'nuvio' || c.platform === 'stremio')).map(conn => (
                         <SelectItem key={conn.id} value={conn.id}>{capitalize(conn.platform)} ({conn.credentials?.email || conn.credentials?.profileId || 'Connection'})</SelectItem>
                       ))}
                     </SelectContent>

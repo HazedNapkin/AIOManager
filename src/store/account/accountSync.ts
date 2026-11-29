@@ -6,6 +6,7 @@ import {
 import { isRecoveredAddonCollection } from '@/api/stremio-client'
 import { mergeAddons, normalizeAddonUrl, hasFallbackAddonName, maskNameLevel } from '@/lib/utils'
 import { createRemoteIdentityMatcher } from '@/lib/addon-instance-identity'
+import { mergeWithReAnchoring, stremioReadIsSourceOfTruth } from '@/lib/external-addon-merge'
 import { filterResurrected, mergeAddonDeletionState } from '@/lib/addon-tombstones'
 import { trace } from '@/lib/trace'
 import { toast } from '@/hooks/use-toast'
@@ -101,6 +102,17 @@ export function mergeRemoteIntoHub(account: Account, remoteAddons: AddonDescript
     const survivingRemote = filterResurrected(normalizedAddons, [], deletionState.deletedAddons)
     const survivingLocal = filterResurrected(account.addons, [], deletionState.deletedAddons)
     trace('sync.merge', 'post-tombstone', { accountId: account.id, survived: survivingRemote.length, stripped: normalizedAddons.length - survivingRemote.length })
+    // External addon management: the hub mirrors the source of truth, never a union. A read of
+    // the source itself adopts it (removals included); a read of any other Stremio login adds
+    // nothing, since rows that login still carries may be ones the source already removed.
+    if (account.allowExternalAddonManagement) {
+        const protectedUrls = new Set((account.protectedAddons || []).map(normalizeAddonUrl))
+        const out = stremioReadIsSourceOfTruth(account) && survivingRemote.length > 0
+            ? mergeWithReAnchoring(survivingLocal, survivingRemote, protectedUrls)
+            : survivingLocal
+        trace('sync.merge', 'external', { accountId: account.id, out: out.length, adopted: out !== survivingLocal })
+        return out
+    }
     const survivingUrls = new Set(survivingRemote.map(a => normalizeAddonUrl(a.transportUrl)))
     const strippedByTombstone = normalizedAddons
         .filter(a => !survivingUrls.has(normalizeAddonUrl(a.transportUrl)))

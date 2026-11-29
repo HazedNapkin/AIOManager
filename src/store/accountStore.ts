@@ -1175,6 +1175,10 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
                         scheduleSessionBoundAuthCheck(updatedAccount.id)
                   }
                   trace('account', 'update.success', { accountId: id, reauthed: !!(data.authKey || (data.email && data.password)), timing: Date.now() - start })
+                  // Autopilot rules carry the external-management flag to the server; resend them when it flips.
+                  if ((account.allowExternalAddonManagement ?? false) !== (updatedAccount.allowExternalAddonManagement ?? false)) {
+                        void get().syncAutopilotRules(id)
+                  }
             } catch (error) {
                   set({ error: (error as Error).message })
                   trace('account', 'update.error', { accountId: id, error: (error as Error).message, timing: Date.now() - start })
