@@ -185,7 +185,7 @@ async function serverReconcile(accountId: string, account: Account, connections:
     }
 }
 
-export async function pushToConnections(accountId: string, options: { addons?: AddonDescriptor[]; allowCollectionShrink?: boolean; ownership?: SyncOwnership; skipPlatforms?: string[]; signal?: AbortSignal } = {}) {
+export async function pushToConnections(accountId: string, options: { addons?: AddonDescriptor[]; allowCollectionShrink?: boolean; ownership?: SyncOwnership; skipPlatforms?: string[]; signal?: AbortSignal; externalPlanned?: boolean } = {}) {
     const ownership = options.ownership
     // A cancelled deploy batch stops the fan-out at the same points a lost ownership does.
     const stopped = () => !!options.signal?.aborted
@@ -196,7 +196,15 @@ export async function pushToConnections(accountId: string, options: { addons?: A
     const eligible = (account?.connections || []).filter(c => c.enabled && isSyncEligibleConnection(c) && !skipPlatforms?.includes(c.platform))
     if (!account || eligible.length === 0) return
 
-    const sourceAddons = options.addons ?? account.addons ?? []
+    let sourceAddons = options.addons ?? account.addons ?? []
+    // External addon management: a push with no explicit edit of its own (deploy, canonical
+    // fold, re-enabled connection, profile swap) is applied onto a fresh source read from the
+    // last list confirmed there, so it cannot revert a change made on the source meanwhile.
+    if (account.allowExternalAddonManagement && !options.externalPlanned) {
+        const { planExternalPushFromBaseline } = await import('./externalFailoverPush')
+        sourceAddons = await planExternalPushFromBaseline(account, sourceAddons)
+        if (stopped() || (ownership && !ownership.current())) return
+    }
     const enabledAddons = sourceAddons.filter(a => a?.flags?.enabled !== false)
     // Per-connection destination projection: each eligible connection receives its
     // own effective list (hub minus that login's exclusions). The hub stays the
@@ -288,6 +296,10 @@ export async function pushToConnections(accountId: string, options: { addons?: A
         // The server reconciler projects each connection's destination policy itself (twin module).
         if (stopped()) return
         await serverReconcile(accountId, account, serverConnections, { addons: sourceAddons, allowCollectionShrink: options.allowCollectionShrink, ownership, signal: options.signal })
+    }
+    if (account.allowExternalAddonManagement) {
+        const { setExternalBaseline } = await import('@/lib/external-baseline')
+        setExternalBaseline(accountId, sourceAddons)
     }
 }
 
