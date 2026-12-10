@@ -14,9 +14,10 @@ import { TRANSITION_MESSAGES } from './failover-decision.js'
 import { stableStringify } from './commit.js'
 import { ownerPredicate } from './owner-scope.js'
 import { urlRef, scrubUrls } from './url-ref.js'
-import { switchReason, platformResults } from './history-detail.js'
+import { switchReason, platformResults, pushErrorCode } from './history-detail.js'
 import { PROBE_TIMEOUT_MS } from '../health-checks.js'
 import { assertAccountActive, ownerCanWrite, accountBlockedInSnapshot, gateCode, AuthStateError, StateUnavailableError } from '../../admin/account-state.js'
+import { withStremioWriteLock } from '../../lib/stremio-write-lock.js'
 
 // Reconcile outcomes that mean the push did not happen and should be retried.
 const RETRYABLE_RECONCILE = new Set(['failed', 'skipped:backoff', 'skipped:auth-cooldown'])
@@ -24,7 +25,7 @@ const reconcileOutcomeKey = (outcome) => (outcome ? (outcome.outcome === 'skippe
 
 // Connection health is keyed by owner; a legacy rule without one is identified by its rule id, on write and on read.
 export const ruleHealthOwner = (rule) => (typeof rule.owner_sync_user === 'string' && rule.owner_sync_user) || `rule:${rule.id}`
-export const ruleStremioConnection = (rule, authKey) => ({ id: `${rule.account_id}:stremio`, platform: 'stremio', accountId: rule.account_id, syncUser: rule.owner_sync_user, healthId: ruleHealthOwner(rule), enabled: true, status: 'active', credentials: { authKey }, capabilities: ['addons'], consecutiveFailures: 0 })
+export const ruleStremioConnection = (rule, authKey, enabled = true) => ({ id: `${rule.account_id}:stremio`, platform: 'stremio', accountId: rule.account_id, syncUser: rule.owner_sync_user, healthId: ruleHealthOwner(rule), enabled, status: 'active', credentials: { authKey }, capabilities: ['addons'], consecutiveFailures: 0 })
 
 export function createProcessRule({
     fastify, nowMs, reconciler, decryptRuleField, runtimeState, cycleTargets, siblingChainPlans,
@@ -32,7 +33,7 @@ export function createProcessRule({
     buildReconciledList, writeStremioCollection, enforceConnectionOnly, syncStremioLive,
     recordFailoverHistory, notifyTransition, planCommit,
     customCheckStatus = null,
-    ruleSnapshots = null, connectionRetry = null, stremioDriver = null, workerFence = null,
+    ruleSnapshots = null, connectionRetry = null, stremioDriver = null, workerFence = null, cycleCache = null,
 }) {
     const { setRuleRuntimeState, getRuleRuntimeState, clearRuleRuntimeState } = runtimeState
     const noteCheckError = runtimeState.setRuleCheckError ?? (() => {})
@@ -62,13 +63,14 @@ export function createProcessRule({
         if (decryptFailures >= 3) {
             const [ownerSql, ownerParams] = ownerPredicate(rule.owner_sync_user, 4)
             await db.run(`UPDATE autopilot_rules SET is_active = 0, updated_at = ${nextRuleVersion('$1')} WHERE id = $2 AND account_id = $3${ownerSql}`, [now, rule.id, rule.account_id, ...ownerParams])
+            cycleCache?.sibling.invalidateAccount(rule.account_id)
             clearRuleRuntimeState(rule.id)
             fastify.log.error({ category: 'Autopilot' }, `[${maskContext(rule.account_id)}] Disabled rule ${rule.id} after repeated decrypt failures.`)
         }
     }
 
-    // Re-pushes the current target to the native connections an earlier push missed. Never touches the DB:
-    // a Stremio rule mirrors the live Stremio collection, a connection-only rule its stored list.
+    // Re-pushes the current target to every missed target, native connections and
+    // the Stremio leg alike. Never touches the DB: the platform is the source.
     const retryConnectionPush = async (rule, entry, ctx) => {
         const { decryptedAuthKey, chain, targetActiveUrl, normalizedTarget, normalizedChain, siblingPlans, preserveUrls = [] } = ctx
         // Account state gate: a blocked owner drops the queue entry entirely, with
@@ -84,19 +86,46 @@ export function createProcessRule({
             throw stateErr
         }
         const attempt = entry.attempts + 1
+        const requested = Array.isArray(entry.connectionIds) ? entry.connectionIds : null
+        // Every target that still failed; cleared only when it actually succeeds.
+        const failed = new Set()
         let unreached = entry.connectionIds
         try {
             if (decryptedAuthKey) {
-                const connections = (await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user) || [])
-                    .filter(c => c.enabled && c.platform !== 'stremio' && (!entry.connectionIds || entry.connectionIds.includes(c.id)))
-                if (connections.length === 0) { connectionRetry.clear(rule.id); return }
-                const live = await stremioDriver.readAddons(decryptedAuthKey)
-                const own = applyOneActiveFlags(live, normalizedChain, normalizedTarget, preserveUrls).list
-                const list = await withCurrentDestinations(own, rule.account_id, rule.owner_sync_user)
-                const result = await reconciler.enforceAccount(rule.account_id, connections, list, { requiredUrls: chain, requiredActiveUrl: targetActiveUrl, canWrite: () => canWriteWithFence(rule), workerFence, ...(preserveUrls.length > 0 ? { preserveUrls } : {}) })
-                await ensureWorkerFence()
-                runtimeState.conflicts?.recordWrite(rule, normalizedChain.filter(url => !preserveUrls.includes(url)), normalizedTarget, connections.filter(c => !unpushedConnectionIds(connections, result).includes(c.id)).map(c => c.id))
-                unreached = unpushedConnectionIds(connections, result)
+                const connections = (await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user, cycleCache?.platformRead) || []).filter(c => c.enabled)
+                const stremioTargets = connections.filter(c => c.platform === 'stremio' && (!requested || requested.includes(c.id)))
+                const nativeTargets = connections.filter(c => c.platform !== 'stremio' && (!requested || requested.includes(c.id)))
+                if (stremioTargets.length === 0 && nativeTargets.length === 0) { connectionRetry.clear(rule.id); return }
+                let stremioList = null
+                if (stremioTargets.length > 0) {
+                    try {
+                        // syncStremioLive takes the Stremio write lock itself.
+                        stremioList = await syncStremioLive(decryptedAuthKey, chain, targetActiveUrl, rule.account_id, rule.id, await ctx.ensureUpdatedAddonList(), false, rule.owner_sync_user, { healthSwap: false })
+                        await ensureWorkerFence()
+                        if (!stremioList) throw new Error('Stremio sync was skipped by the chain guard')
+                        runtimeState.conflicts?.recordWrite(rule, normalizedChain.filter(url => !preserveUrls.includes(url)), normalizedTarget, stremioTargets.map(c => c.id))
+                    } catch (err) {
+                        if (err instanceof AuthStateError || err instanceof StateUnavailableError) throw err
+                        // A 401 already disabled the rule in the DB: never leave a retry for it.
+                        if (err.status !== 401) for (const c of stremioTargets) failed.add(c.id)
+                        fastify.log.warn({ category: 'Autopilot' }, `[${maskContext(rule.account_id)}] Stremio push retry failed: ${scrubUrls(err.message)}`)
+                    }
+                }
+                if (nativeTargets.length > 0) {
+                    try {
+                        const list = stremioList || await withCurrentDestinations(await ctx.ensureUpdatedAddonList(), rule.account_id, rule.owner_sync_user, cycleCache)
+                        const result = await reconciler.enforceAccount(rule.account_id, nativeTargets, list, { requiredUrls: chain, requiredActiveUrl: targetActiveUrl, canWrite: () => canWriteWithFence(rule), workerFence, platformRead: cycleCache?.platformRead, ...(preserveUrls.length > 0 ? { preserveUrls } : {}) })
+                        await ensureWorkerFence()
+                        const missed = new Set(unpushedConnectionIds(nativeTargets, result))
+                        for (const c of nativeTargets) if (missed.has(c.id)) failed.add(c.id)
+                        runtimeState.conflicts?.recordWrite(rule, normalizedChain.filter(url => !preserveUrls.includes(url)), normalizedTarget, nativeTargets.filter(c => !missed.has(c.id)).map(c => c.id))
+                    } catch (err) {
+                        if (err instanceof AuthStateError || err instanceof StateUnavailableError) throw err
+                        for (const c of nativeTargets) failed.add(c.id)
+                        fastify.log.warn({ category: 'Autopilot' }, `[${maskContext(rule.account_id)}] Connection push retry failed: ${scrubUrls(err.message)}`)
+                    }
+                }
+                unreached = [...failed]
             } else {
                 const result = await enforceConnectionOnly(rule, await ctx.ensureUpdatedAddonList(), chain, targetActiveUrl, siblingPlans, ctx.getMirrorChainUrls(), entry.connectionIds, { healthSwap: true })
                 await ensureWorkerFence()
@@ -452,6 +481,7 @@ export function createProcessRule({
         let unpushedConnections = []
         let confirmedScopes = []
         let pushedPlatforms = null
+        let failingPlatforms = null
         if (needsSync) await ensureUpdatedAddonList()
         if (skipContestedTarget(targetActiveUrl)) { showConflict(); return conflictHeartbeat({ stabilization }) }
         if (needsSync) {
@@ -490,10 +520,16 @@ export function createProcessRule({
                         }
                     } else {
                         unpushedConnections = result.failedIds || []
+                        // The pruned set is proven against every targeted connection's
+                        // live read; drop exactly those URLs from the snapshot we persist.
+                        const pruned = new Set((result.prunedUrls || []).map(url => normalizeAddonUrl(url).toLowerCase()))
+                        const baseList = pruned.size > 0
+                            ? updatedAddonList.filter(addon => !pruned.has(normalizeAddonUrl(addon?.transportUrl || addon?.url || '').toLowerCase()))
+                            : updatedAddonList
                         if (result.recoveredAddons.length > 0) {
                             const recoveredByUrl = new Map(result.recoveredAddons.map(addon => [normalizeAddonUrl(addon?.transportUrl || '').toLowerCase(), addon]))
                             const existingUrls = new Set()
-                            reconciledList = updatedAddonList.map(addon => {
+                            reconciledList = baseList.map(addon => {
                                 const url = normalizeAddonUrl(addon?.transportUrl || '').toLowerCase()
                                 existingUrls.add(url)
                                 return recoveredByUrl.get(url) || addon
@@ -503,89 +539,181 @@ export function createProcessRule({
                                 if (url && !existingUrls.has(url)) reconciledList.push(addon)
                             }
                         } else {
-                            reconciledList = updatedAddonList
+                            reconciledList = baseList
                         }
                         syncSucceeded = true
                         pushedPlatforms = result.targets ? platformResults(result.targets, { okIds: result.syncedIds, states: result.connectionStates, since: pushStartedAt }) : null
-                        confirmedScopes = result.syncedIds || (await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user) || []).filter(c => c.enabled && (!rule.connection_id || c.id === rule.connection_id) && result.synced.includes(c.platform) && !(result.failedIds || []).includes(c.id)).map(c => c.id)
+                        confirmedScopes = result.syncedIds || (await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user, cycleCache?.platformRead) || []).filter(c => c.enabled && (!rule.connection_id || c.id === rule.connection_id) && result.synced.includes(c.platform) && !(result.failedIds || []).includes(c.id)).map(c => c.id)
                         fastify.log.info({ category: 'Autopilot', fmt: 'ap.push', n: reconciledList?.length ?? updatedAddonList?.length, acct: rule.account_id, ref: urlRef(normalizedTarget), platforms: synced }, `[${maskContext(rule.account_id)}] Synced ${urlRef(normalizedTarget)} to ${synced.join(', ')}.`)
                     }
                 } else if (isUnifiedEnforcement() && reconciler?.enforceAccount) {
-                    const built = await buildReconciledList(decryptedAuthKey, chain, writeTarget, rule.account_id, rule.id, updatedAddonList, hasChanged, rule.owner_sync_user)
-                    built.canonical = await withCurrentDestinations(built.canonical, rule.account_id, rule.owner_sync_user)
-                    reconciledList = built.canonical
-
-                    const stremioConn = ruleStremioConnection(rule, decryptedAuthKey)
-                    const connectionTargets = pushAll ? (await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user)).filter(c => c.enabled && c.platform !== 'stremio') : []
-                    const stremioWriter = async (conn) => {
-                        try {
-                            await writeStremioCollection(conn.credentials.authKey, built.canonical, { remoteAddons: built.remoteAddons, normalizedActive: built.normalizedActive, accountId: rule.account_id, syncUser: rule.owner_sync_user, connectionId: conn.id, ruleId: rule.id, chain, healthSwap: pushAll, heldSwap, preserveUrls: built.preserveUrls || [] })
-                        } catch (err) {
-                            if (err.status === 401) {
-                                fastify.log.error({ category: 'Autopilot', fmt: 'ap.auth_expired', acct: rule.account_id }, `[${maskContext(rule.account_id)}] Auth Key Expired (401). Disabling rule.`)
-                                const [ownerSql, ownerParams] = ownerPredicate(rule.owner_sync_user, 4)
-                                await db.run(`UPDATE autopilot_rules SET is_active = 0, updated_at = ${nextRuleVersion('$1')} WHERE id = $2 AND account_id = $3${ownerSql}`, [nowMs(), rule.id, rule.account_id, ...ownerParams])
-                            }
-                            throw err
-                        }
+                    const connections = await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user, cycleCache?.platformRead) || []
+                    // Carry the real Stremio connection state into the unified push: a paused
+                    // Stremio login on a mixed account must not be force-written.
+                    const resolvedStremio = connections.filter(c => c.platform === 'stremio')
+                    const stremioState = resolvedStremio.find(c => c.credentials?.authKey === decryptedAuthKey) || resolvedStremio.find(c => c.id === `${rule.account_id}:stremio`)
+                    const stremioConn = ruleStremioConnection(rule, decryptedAuthKey, stremioState ? stremioState.enabled !== false : true)
+                    const connectionTargets = pushAll ? connections.filter(c => c.enabled && c.platform !== 'stremio') : []
+                    const stremioTarget = stremioConn.enabled ? stremioConn : null
+                    const enforceTargets = [...(stremioTarget ? [stremioTarget] : []), ...connectionTargets]
+                    const confirmedIds = new Set()
+                    const connectionStates = {}
+                    const conflictHolds = {}
+                    let chainGuardSkipped = false
+                    let stremioError = null
+                    let stremioCanonical = null
+                    const absorb = (outcome, targets) => {
+                        if (!outcome) return
+                        const okIds = Array.isArray(outcome.syncedIds)
+                            ? outcome.syncedIds
+                            : (targets || []).filter(t => (outcome.synced || []).includes(t.platform)).map(t => t.id)
+                        for (const id of okIds) confirmedIds.add(id)
+                        Object.assign(connectionStates, outcome.connectionStates || {})
+                        Object.assign(conflictHolds, outcome.conflictHolds || {})
+                        chainGuardSkipped = chainGuardSkipped || outcome.chainGuardSkipped === true
                     }
-
-                    const result = await reconciler.enforceAccount(rule.account_id, [stremioConn, ...connectionTargets], built.canonical, { stremioWriter, canWrite: () => canWriteWithFence(rule), workerFence, ...(preserveUrls.length > 0 ? { preserveUrls } : {}) })
-                    await ensureWorkerFence()
-                    const heldFromWrite = Object.values(result.conflictHolds || {})[0]
+                    if (stremioTarget) {
+                        // Same lock Hydra mutations take: the unified read-modify-write must not
+                        // interleave with a Hydra collection write. Nothing inside re-acquires it.
+                        const outcome = await withStremioWriteLock({ accountId: rule.account_id, authKey: decryptedAuthKey }, async () => {
+                            let built = null
+                            try {
+                                built = await buildReconciledList(decryptedAuthKey, chain, writeTarget, rule.account_id, rule.id, updatedAddonList, hasChanged, rule.owner_sync_user, rule.connection_id)
+                            } catch (err) {
+                                if (err instanceof AuthStateError || err instanceof StateUnavailableError) throw err
+                                // A Stremio read failure is the Stremio leg's failure only: native
+                                // targets still enforce from the stored list and Stremio is retried.
+                                stremioError = err
+                                fastify.log.warn({ category: 'Autopilot' }, `[${maskContext(rule.account_id)}] Stremio read failed; native targets still enforce: ${scrubUrls(err.message)}`)
+                                return null
+                            }
+                            built.canonical = await withCurrentDestinations(built.canonical, rule.account_id, rule.owner_sync_user, cycleCache)
+                            stremioCanonical = built.canonical
+                            reconciledList = built.canonical
+                            const stremioWriter = async (conn) => {
+                                try {
+                                    await writeStremioCollection(conn.credentials.authKey, built.canonical, { remoteAddons: built.remoteAddons, normalizedActive: built.normalizedActive, accountId: rule.account_id, syncUser: rule.owner_sync_user, connectionId: conn.id, ruleId: rule.id, chain, healthSwap: pushAll, heldSwap, preserveUrls: built.preserveUrls || [] })
+                                } catch (err) {
+                                    if (err.status === 401) {
+                                        fastify.log.error({ category: 'Autopilot', fmt: 'ap.auth_expired', acct: rule.account_id }, `[${maskContext(rule.account_id)}] Auth Key Expired (401). Disabling rule.`)
+                                        const [ownerSql, ownerParams] = ownerPredicate(rule.owner_sync_user, 4)
+                                        await db.run(`UPDATE autopilot_rules SET is_active = 0, updated_at = ${nextRuleVersion('$1')} WHERE id = $2 AND account_id = $3${ownerSql}`, [nowMs(), rule.id, rule.account_id, ...ownerParams])
+                                        cycleCache?.sibling.invalidateAccount(rule.account_id)
+                                    }
+                                    stremioError = err
+                                    throw err
+                                }
+                            }
+                            return reconciler.enforceAccount(rule.account_id, [stremioTarget], built.canonical, { stremioWriter, canWrite: () => canWriteWithFence(rule), workerFence, platformRead: cycleCache?.platformRead, ...(preserveUrls.length > 0 ? { preserveUrls } : {}) })
+                        })
+                        await ensureWorkerFence()
+                        absorb(outcome, [stremioTarget])
+                    }
+                    if (connectionTargets.length > 0) {
+                        const canonical = stremioCanonical || await withCurrentDestinations(updatedAddonList, rule.account_id, rule.owner_sync_user, cycleCache)
+                        if (!reconciledList) reconciledList = canonical
+                        const outcome = await reconciler.enforceAccount(rule.account_id, connectionTargets, canonical, { canWrite: () => canWriteWithFence(rule), workerFence, platformRead: cycleCache?.platformRead, ...(preserveUrls.length > 0 ? { preserveUrls } : {}) })
+                        await ensureWorkerFence()
+                        absorb(outcome, connectionTargets)
+                    }
+                    const heldFromWrite = Object.values(conflictHolds)[0]
                     if (heldFromWrite) {
                         throw Object.assign(new Error('Another writer keeps changing these addons. Enforcement is paused.'), {
                             code: 'contested_by_other_writer',
                             conflict: heldFromWrite,
                         })
                     }
-                    if (!result.synced.includes('stremio')) throw new Error('Stremio enforcement failed')
-                    syncSucceeded = true
-                    const syncedPlatforms = result.synced.map(p => p === 'stremio' ? 'Stremio' : p)
-                    const unreached = new Set(unpushedConnectionIds(connectionTargets, result))
-                    unpushedConnections = [...unreached]
-                    confirmedScopes = ['stremio', ...connectionTargets.filter(c => c.enabled && !unreached.has(c.id)).map(c => c.id)]
-                    pushedPlatforms = platformResults([stremioConn, ...connectionTargets], { okIds: confirmedScopes.map(id => (id === 'stremio' ? stremioConn.id : id)), states: result.connectionStates, since: pushStartedAt })
-                    const failedPlatforms = connectionTargets.filter(c => unreached.has(c.id)).map(c => c.platform)
+                    unpushedConnections = enforceTargets.filter(t => !confirmedIds.has(t.id)).map(t => t.id)
+                    confirmedScopes = [
+                        ...(stremioTarget && confirmedIds.has(stremioTarget.id) ? ['stremio'] : []),
+                        ...connectionTargets.filter(c => confirmedIds.has(c.id)).map(c => c.id),
+                    ]
+                    syncSucceeded = enforceTargets.some(t => confirmedIds.has(t.id))
+                    pushedPlatforms = platformResults(enforceTargets, { okIds: [...confirmedIds], states: connectionStates, since: pushStartedAt })
+                    const syncedPlatforms = enforceTargets.filter(t => confirmedIds.has(t.id)).map(t => t.platform === 'stremio' ? 'Stremio' : t.platform)
+                    const failedPlatforms = enforceTargets.filter(t => !confirmedIds.has(t.id)).map(t => t.platform)
+                    if (enforceTargets.length > 0 && !syncSucceeded) {
+                        failingPlatforms = failedPlatforms
+                        const details = [
+                            stremioError ? `Stremio: ${scrubUrls(stremioError.message)}` : null,
+                            ...enforceTargets.filter(t => !confirmedIds.has(t.id) && t.platform !== 'stremio' && connectionStates[t.id]?.lastError)
+                                .map(t => `${t.platform}: ${scrubUrls(connectionStates[t.id].lastError)}`),
+                        ].filter(Boolean)
+                        const detail = details.length > 0 ? `: ${details.join('; ')}` : ''
+                        throw Object.assign(new Error(`Enforcement failed on every targeted platform${chainGuardSkipped ? ' (chain guard)' : ''}${detail}`), stremioError ? { cause: stremioError, ...(stremioError.code ? { code: stremioError.code } : {}) } : {})
+                    }
+                    if (enforceTargets.length === 0) fastify.log.warn({ category: 'Autopilot' }, `[${maskContext(rule.account_id)}] No enabled target to enforce.`)
+                    if (stremioError) fastify.log.warn({ category: 'Autopilot' }, `[${maskContext(rule.account_id)}] Stremio leg will be retried: ${scrubUrls(stremioError.message)}`)
                     const failedNote = failedPlatforms.length > 0 ? ` (push failed: ${failedPlatforms.join(', ')})` : ''
-                    fastify.log.info({ category: 'Autopilot', fmt: 'ap.push', n: built.canonical.length, acct: rule.account_id, ref: urlRef(normalizedTarget), platforms: result.synced, failnote: failedPlatforms.length > 0 ? failedPlatforms : null }, `[${maskContext(rule.account_id)}] Synced ${urlRef(normalizedTarget)} to ${syncedPlatforms.join(', ')}.${failedNote}`)
+                    fastify.log.info({ category: 'Autopilot', fmt: 'ap.push', n: reconciledList?.length ?? 0, acct: rule.account_id, ref: urlRef(normalizedTarget), platforms: [...confirmedIds], failnote: failedPlatforms.length > 0 ? failedPlatforms : null }, `[${maskContext(rule.account_id)}] Synced ${urlRef(normalizedTarget)} to ${syncedPlatforms.join(', ')}.${failedNote}`)
                 } else {
-                    reconciledList = await syncStremioLive(decryptedAuthKey, chain, writeTarget, rule.account_id, rule.id, updatedAddonList, hasChanged, rule.owner_sync_user, { healthSwap: pushAll, heldSwap, chainOutage })
-                    await ensureWorkerFence()
-                    syncSucceeded = true
-                    confirmedScopes = ['stremio']
-
-                    const syncedPlatforms = ['Stremio']
-                    const failedPlatforms = []
                     const stremioTarget = { id: `${rule.account_id}:stremio`, platform: 'stremio', enabled: true }
-                    pushedPlatforms = [{ id: stremioTarget.id, platform: 'stremio', ok: true }]
-                    if (pushAll && reconciler) {
+                    const syncedPlatforms = []
+                    const failedPlatforms = []
+                    let stremioError = null
+                    let connectionError = null
+                    try {
+                        reconciledList = await syncStremioLive(decryptedAuthKey, chain, writeTarget, rule.account_id, rule.id, updatedAddonList, hasChanged, rule.owner_sync_user, { healthSwap: pushAll, heldSwap, chainOutage })
+                        await ensureWorkerFence()
+                        syncSucceeded = true
+                        confirmedScopes = ['stremio']
+                        syncedPlatforms.push('Stremio')
+                        pushedPlatforms = [{ id: stremioTarget.id, platform: 'stremio', ok: true }]
+                    } catch (stremioErr) {
+                        // Typed state refusals are background skips, not sync failures.
+                        if (stremioErr instanceof AuthStateError || stremioErr instanceof StateUnavailableError) throw stremioErr
+                        stremioError = stremioErr
+                        failedPlatforms.push('stremio')
+                        pushedPlatforms = [{ id: stremioTarget.id, platform: 'stremio', ok: false, error: pushErrorCode(stremioErr.message) }]
+                        fastify.log.warn({ category: 'Autopilot' }, `[${maskContext(rule.account_id)}] Stremio sync failed; continuing with native connections: ${scrubUrls(stremioErr.message)}`)
+                    }
+                    // A Stremio failure must not skip the native connections of a mixed
+                    // account: they enforce independently and their success stands.
+                    if (reconciler && (stremioError || pushAll)) {
                         let connTargets = []
                         try {
-                            const conns = await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user)
+                            const conns = await reconciler.resolveConnections(rule.account_id, rule.owner_sync_user, cycleCache?.platformRead)
                             const targets = conns.filter(c => c.enabled && c.platform !== 'stremio')
                             connTargets = targets
                             if (targets.length > 0) {
+                                const baseList = reconciledList ?? updatedAddonList
                                 const outcome = preserveUrls.length > 0
-                                    ? await reconciler.enforceAccount(rule.account_id, targets, reconciledList ?? updatedAddonList, { ...(chainOutage ? {} : { requiredUrls: chain, requiredActiveUrl: targetActiveUrl }), preserveUrls, canWrite: () => canWriteWithFence(rule), workerFence })
-                                    : await reconciler.reconcileAccount(rule.account_id, null, conns, reconciledList ?? updatedAddonList, { canWrite: () => canWriteWithFence(rule), workerFence })
+                                    ? await reconciler.enforceAccount(rule.account_id, targets, baseList, { ...(chainOutage ? {} : { requiredUrls: chain, requiredActiveUrl: targetActiveUrl }), preserveUrls, canWrite: () => canWriteWithFence(rule), workerFence, platformRead: cycleCache?.platformRead })
+                                    : await reconciler.reconcileAccount(rule.account_id, null, conns, baseList, { canWrite: () => canWriteWithFence(rule), workerFence, platformRead: cycleCache?.platformRead })
                                 await ensureWorkerFence()
                                 const unreachedIds = preserveUrls.length > 0 ? new Set(unpushedConnectionIds(targets, outcome)) : null
                                 const unreached = targets.filter(c => c.enabled && (unreachedIds ? unreachedIds.has(c.id) : RETRYABLE_RECONCILE.has(reconcileOutcomeKey(outcome?.outcomes?.[c.id]))))
                                 confirmedScopes.push(...targets.filter(c => c.enabled && (outcome?.outcomes?.[c.id] ? ['written', 'unchanged'].includes(outcome.outcomes[c.id].outcome) : !unreached.includes(c))).map(c => c.id))
-                                unpushedConnections = unreached.map(c => c.id)
-                                pushedPlatforms = platformResults([stremioTarget, ...targets], { okIds: [stremioTarget.id, ...targets.filter(c => !unreached.includes(c)).map(c => c.id)], states: outcome?.connectionStates ?? reconciler.getConnectionStates?.(rule.account_id, ruleHealthOwner(rule)), outcomes: outcome?.outcomes, since: pushStartedAt })
-                                syncedPlatforms.push(...targets.filter(c => !unreached.includes(c)).map(c => c.platform))
+                                const reached = targets.filter(c => !unreached.includes(c))
+                                unpushedConnections = [...(stremioError ? [stremioTarget.id] : []), ...unreached.map(c => c.id)]
+                                const stremioEntry = stremioError
+                                    ? { id: stremioTarget.id, platform: 'stremio', ok: false, error: pushErrorCode(stremioError.message) }
+                                    : { id: stremioTarget.id, platform: 'stremio', ok: true }
+                                pushedPlatforms = [stremioEntry, ...platformResults(targets, { okIds: reached.map(c => c.id), states: outcome?.connectionStates ?? reconciler.getConnectionStates?.(rule.account_id, ruleHealthOwner(rule)), outcomes: outcome?.outcomes, since: pushStartedAt })]
+                                syncedPlatforms.push(...reached.map(c => c.platform))
                                 failedPlatforms.push(...unreached.map(c => c.platform))
+                                if (reached.length > 0) syncSucceeded = true
                             }
                         } catch (connErr) {
                             // Typed state refusals are background skips, not sync failures.
                             if (connErr instanceof AuthStateError || connErr instanceof StateUnavailableError) throw connErr
-                            unpushedConnections = null
-                            failedPlatforms.push('connection sync')
+                            connectionError = connErr
+                            unpushedConnections = connTargets.length > 0 ? connTargets.map(c => c.id) : null
+                            const failedNames = connTargets.length > 0 ? connTargets.map(c => c.platform) : [rule.platform && rule.platform !== 'stremio' ? rule.platform : 'native']
+                            failedPlatforms.push(...failedNames)
                             pushedPlatforms = [pushedPlatforms[0], ...platformResults(connTargets, { okIds: [], failure: connErr.message })]
                             fastify.log.warn({ category: 'Autopilot' }, `[${maskContext(rule.account_id)}] Connection sync failed: ${scrubUrls(connErr.message)}`)
                         }
+                    }
+                    if (stremioError && !syncSucceeded) {
+                        failingPlatforms = [...new Set(failedPlatforms)]
+                        if (connectionError) {
+                            throw Object.assign(new Error(`${scrubUrls(stremioError.message)}; connection sync failed: ${scrubUrls(connectionError.message)}`), {
+                                cause: stremioError,
+                                ...(stremioError.code || connectionError.code ? { code: stremioError.code || connectionError.code } : {}),
+                            })
+                        }
+                        throw stremioError
                     }
                     const failedNote = failedPlatforms.length > 0 ? ` (push failed: ${failedPlatforms.join(', ')})` : ''
                     fastify.log.info({ category: 'Autopilot', fmt: 'ap.push', n: reconciledList?.length ?? updatedAddonList?.length, acct: rule.account_id, ref: urlRef(normalizedTarget), platforms: syncedPlatforms, failnote: failedPlatforms.length > 0 ? failedPlatforms : null }, `[${maskContext(rule.account_id)}] Synced ${urlRef(normalizedTarget)} to ${syncedPlatforms.join(', ')}.${failedNote}`)
@@ -599,8 +727,10 @@ export function createProcessRule({
                 // history row, the notification, the retry scheduling and the commit plan.
                 const ownerBlockedAfterWrite = accountBlockedInSnapshot(rule.owner_sync_user)
 
-                if (!ownerBlockedAfterWrite && hasChanged && syncSucceeded && connectionRetry) {
-                    if (unpushedConnections === null || unpushedConnections.length > 0) {
+                // A failed leg is retried even on a non-swap repair cycle (hasChanged false).
+                const retryUnpushed = unpushedConnections === null || unpushedConnections.length > 0
+                if (!ownerBlockedAfterWrite && connectionRetry && ((hasChanged && syncSucceeded) || retryUnpushed)) {
+                    if (retryUnpushed) {
                         connectionRetry.schedule(rule.id, { accountId: rule.account_id, target: normalizedTarget, connectionIds: unpushedConnections })
                         fastify.log.warn({ category: 'Autopilot' }, `[${maskContext(rule.account_id)}] Connection push will be retried: ${unpushedConnections ? `${unpushedConnections.length} connection(s)` : 'every connection'}.`)
                     } else {
@@ -650,7 +780,9 @@ export function createProcessRule({
                     ruleSnapshots?.releaseList?.(rule.id)
                     return null
                 }
-                fastify.log.error({ category: 'Autopilot', fmt: 'ap.push_failed', acct: rule.account_id, platform: 'stremio', err: syncErr }, `[${maskContext(rule.account_id)}] Stremio sync error: ${scrubUrls(syncErr.message)}`)
+                const failed = failingPlatforms && failingPlatforms.length > 0 ? [...new Set(failingPlatforms)] : ['stremio']
+                const platformLabel = failed.map(p => p === 'stremio' ? 'Stremio' : p).join(', ')
+                fastify.log.error({ category: 'Autopilot', fmt: 'ap.push_failed', acct: rule.account_id, platform: failed[0], platforms: failed, err: syncErr }, `[${maskContext(rule.account_id)}] ${platformLabel} sync error: ${scrubUrls(syncErr.message)}`)
                 if (!showConflict() && !['chain_overlap', 'contested_by_other_writer'].includes(syncErr.code)) noteCheckError(rule.id, rule.account_id, 'sync_failed', syncErr.message)
             }
         }

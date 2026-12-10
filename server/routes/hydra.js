@@ -6,6 +6,7 @@ import { decrypt, encrypt } from '../crypto.js'
 import { FALLBACK_KEYS, PRIMARY_KEY } from '../keys.js'
 import { ownerSaveDb } from '../autopilot/write-tripwire.js'
 import { nextRuleVersion } from '../autopilot/v1/rule-version.js'
+import { invalidateAccountLiveRead, invalidateAccountPlatformReads } from '../autopilot/v1/cycle-cache.js'
 import { VERSION } from '../config.js'
 import { enqueueProxyRequest } from '../proxy-queue.js'
 import { guardedResilientFetch, guardedWebFetch } from '../utils/safe-fetch.js'
@@ -13,9 +14,11 @@ import { writeEncryptedIfChanged } from '../db-guards.js'
 import { normalizeAddonUrl } from '../utils/addon-url.js'
 import { normalizeHydraAddonInput } from '../utils/addon-shape.js'
 import { isExcludedFromDestinations } from '../utils/addon-destinations.js'
+import { loadAccountDestinations } from '../lib/addon-destination-store.js'
 import { getLatestStremioCredential, resolveStremioConnectionIdentity } from '../lib/stremio-credentials.js'
 import { invalidateCanonicalAddons, readCanonicalCached, rememberCanonicalAuthKey } from '../hydra/canonical-cache.js'
-import { addonActionUrlKey, recordAddonActions, withHydraAccountLock, withHydraFanoutLock } from '../lib/addon-actions.js'
+import { addonActionUrlKey, recordAddonActions, withHydraAccountLock } from '../lib/addon-actions.js'
+import { withStremioWriteLock } from '../lib/stremio-write-lock.js'
 import { isReadOnlyReplica } from '../config.js'
 import { assertAccountActive, assertWritablePrimary, ownerCanWriteOrFail, AuthStateError, StateUnavailableError, ReadOnlyReplicaError } from '../admin/account-state.js'
 
@@ -25,6 +28,11 @@ const MAX_ADDONS_IN_COLLECTION = 500
 const LAST_USED_COALESCE_MS = 60_000
 
 let logger = console
+
+function isUniqueViolation(err) {
+    const code = String(err?.code || '')
+    return code === '23505' || code.startsWith('SQLITE_CONSTRAINT')
+}
 
 function aiostreamsIdentity(raw) {
     try {
@@ -130,15 +138,16 @@ function withTimeout(promise, ms, message) {
     ]).finally(() => clearTimeout(timer))
 }
 
-function getCanonicalAddonsCached(accountId, syncUser) {
-    return readCanonicalCached(accountId, syncUser, () => getCanonicalAddons(accountId, syncUser))
+function getCanonicalAddonsCached(accountId, syncUser, reconciler = null) {
+    return readCanonicalCached(accountId, syncUser, () => getCanonicalAddons(accountId, syncUser, reconciler))
 }
 
 // Mutations build a full-replace from this, so a read failure must stop the write.
-async function readFreshCanonical(account, reply) {
+async function readFreshCanonical(account, reply, reconciler = null) {
     try {
-        return await getCanonicalAddons(account.account_id, account.sync_user)
-    } catch {
+        return await getCanonicalAddons(account.account_id, account.sync_user, reconciler)
+    } catch (err) {
+        logger.error({ err, category: 'Hydra', accountId: account.account_id }, 'Hydra canonical read failed')
         reply.code(503).header('Retry-After', '30')
         return null
     }
@@ -146,20 +155,36 @@ async function readFreshCanonical(account, reply) {
 
 const UNAVAILABLE = { error: 'unavailable', message: 'Could not read the current addon collection. Try again shortly.' }
 
-async function getCanonicalAddons(accountId, syncUser) {
-    // Stremio accounts are served Stremio-first (the most mature path). Filter to the Stremio
-    // credential so a Nuvio/Hydra credential row doesn't get mis-used as a Stremio authKey.
+async function getCanonicalAddons(accountId, syncUser, reconciler = null) {
+    // Hub canonical first: it is the source of truth and a valid empty array is
+    // authoritative. A missing or damaged row falls back to live platform state.
+    const canonical = await db.get(
+        'SELECT addon_list FROM account_canonical_addons WHERE account_id = $1 AND sync_user = $2',
+        [accountId, syncUser]
+    )
+    if (canonical?.addon_list) {
+        const decrypted = decrypt(canonical.addon_list, FALLBACK_KEYS)
+        let parsed = null
+        let damage = decrypted ? null : 'decrypt'
+        if (decrypted) {
+            try {
+                parsed = JSON.parse(decrypted)
+                if (!Array.isArray(parsed)) damage = 'shape'
+            } catch {
+                damage = 'json'
+            }
+        }
+        if (!damage) return parsed
+        // Never 503 an account that previously worked: warn and fall through to the
+        // live reads. A genuinely valid [] returned above and is never resurrected.
+        logger.warn({ category: 'Hydra' }, `[${accountId}] Stored addon collection is unreadable (${damage}); falling back to live platform state.`)
+    }
+
+    // No usable canonical row: serve live Stremio when credentialed, else native.
+    // A cold Nuvio/Hydra-only account must never read as [].
     const cred = await getLatestStremioCredential(accountId, syncUser)
     if (cred?.auth_key) {
-        const mixed = await db.get(
-            "SELECT 1 FROM server_credentials WHERE account_id = $1 AND sync_user = $2 AND credential_type IN ('nuvio', 'hydra') LIMIT 1",
-            [accountId, syncUser]
-        )
-        if (mixed) {
-            logger.warn({ category: 'Hydra' }, `[${accountId}] Account has both Stremio and non-Stremio credentials; inbound reads prefer Stremio and may not reflect the non-Stremio setup.`)
-        }
-        // Fail closed: a decrypt or read failure must never fall through to a stale
-        // canonical row, an autopilot snapshot or [].
+        // Fail closed: never fall through to a stale row, a rule snapshot or [].
         const authKey = decrypt(cred.auth_key, FALLBACK_KEYS)
         if (!authKey) throw new Error('Failed to decrypt credentials')
         rememberCanonicalAuthKey(authKey, accountId, syncUser)
@@ -170,20 +195,13 @@ async function getCanonicalAddons(accountId, syncUser) {
         return addons
     }
 
-    // Hub canonical: the inbound source for accounts the server can't read via Stremio
-    // (Nuvio-only / local-only). Written by the client on sync (account_canonical_addons).
-    // An empty array here is authoritative: the Hub genuinely has no addons.
-    const canonical = await db.get(
-        'SELECT addon_list FROM account_canonical_addons WHERE account_id = $1 AND sync_user = $2',
-        [accountId, syncUser]
-    )
-    if (canonical?.addon_list) {
-        const decrypted = decrypt(canonical.addon_list, FALLBACK_KEYS)
-        if (decrypted) {
-            try {
-                const parsed = JSON.parse(decrypted)
-                if (Array.isArray(parsed)) return parsed
-            } catch {}
+    if (reconciler?.readAccountAddons) {
+        try {
+            const live = await reconciler.readAccountAddons(accountId, syncUser)
+            if (live && Array.isArray(live.addons)) return live.addons
+        } catch (err) {
+            if (err instanceof AuthStateError || err instanceof StateUnavailableError || err instanceof ReadOnlyReplicaError) throw err
+            logger.warn({ category: 'Hydra' }, `[${accountId}] Native live read failed: ${err.message}`)
         }
     }
 
@@ -244,21 +262,14 @@ const CANONICAL_ONLY_WARNING = 'Written to the AIOManager store only; changes pr
 // Destination rules must be current for every external write. A TTL here could
 // re-install an addon immediately after its owner excluded a destination.
 async function loadCanonicalDestinations(accountId, syncUser) {
-    const row = await db.get(
-        'SELECT addon_list FROM account_canonical_addons WHERE account_id = $1 AND sync_user = $2',
-        [accountId, syncUser]
-    )
-    const byUrl = new Map()
-    if (!row?.addon_list) return byUrl
-    const decrypted = decrypt(row.addon_list, FALLBACK_KEYS)
-    if (!decrypted) throw new Error('Could not read the stored destination rules')
-    const parsed = JSON.parse(decrypted)
-    if (!Array.isArray(parsed)) throw new Error('Invalid stored addon collection')
-    for (const addon of parsed) {
-        const url = normalizeAddonUrl(addon?.transportUrl || '').toLowerCase()
-        if (url && addon?.destinations) byUrl.set(url, addon.destinations)
+    try {
+        return (await loadAccountDestinations(db, accountId, syncUser)) || new Map()
+    } catch (err) {
+        // Unreadable policy is unavailable state, never an empty policy.
+        const unavailable = new StateUnavailableError()
+        unavailable.cause = err
+        throw unavailable
     }
-    return byUrl
 }
 
 function graftStoredDestinations(addons, policyByUrl) {
@@ -305,29 +316,64 @@ function mergePutRows(addons, current) {
         const key = addonUrlKey(a)
         if (key && !currentByUrl.has(key)) currentByUrl.set(key, a)
     }
-    return addons.map(raw => {
+    const merged = []
+    const indexByUrl = new Map()
+    for (const raw of addons) {
         const n = normalizeHydraAddonInput(raw)
-        if (!n) return null
-        const base = currentByUrl.get(addonUrlKey(n))
+        if (!n) continue
+        const key = addonUrlKey(n)
+        const base = currentByUrl.get(key)
         const sentManifest = raw.manifest && typeof raw.manifest === 'object' && !Array.isArray(raw.manifest) ? raw.manifest : {}
-        return {
+        const row = {
             ...(base || {}),
             transportUrl: n.transportUrl,
             manifest: { ...(base?.manifest || n.manifest), ...sentManifest, ...nonEmptyFields(n.manifest) },
             flags: { ...(base?.flags || {}), enabled: n.flags.enabled }
         }
-    }).filter(Boolean)
+        if (key && indexByUrl.has(key)) {
+            merged[indexByUrl.get(key)] = row
+        } else {
+            if (key) indexByUrl.set(key, merged.length)
+            merged.push(row)
+        }
+    }
+    return merged
 }
 
-async function stremioCredentialMode(accountId, syncUser) {
-    const cred = await getLatestStremioCredential(accountId, syncUser)
-    return cred?.auth_key ? 'stremio' : 'canonical'
+// Actual platform membership for a read-only response (install-already-present):
+// Stremio when the server holds its credential, every enabled native connection.
+async function currentPlatformMembership(account, reconciler) {
+    const platforms = []
+    const cred = await getLatestStremioCredential(account.account_id, account.sync_user || '')
+    if (cred?.auth_key) platforms.push('stremio')
+    if (reconciler?.resolveConnections) {
+        try {
+            const connections = await reconciler.resolveConnections(account.account_id, account.sync_user || '')
+            for (const connection of connections || []) {
+                if (!connection.enabled || connection.platform === 'realstream') continue
+                if (!platforms.includes(connection.platform)) platforms.push(connection.platform)
+            }
+        } catch (err) {
+            logger.warn({ category: 'Hydra' }, `[${account.account_id}] Could not resolve platform membership: ${err.message}`)
+        }
+    }
+    return platforms
 }
 
-function propagationFields(mode) {
-    return mode === 'stremio'
-        ? { propagatedTo: ['stremio'] }
-        : { propagatedTo: [], warning: CANONICAL_ONLY_WARNING }
+function propagationFields(value, failedPlatforms = []) {
+    const propagatedTo = Array.isArray(value) ? value : value === 'stremio' ? ['stremio'] : []
+    const failed = [...new Set(failedPlatforms)].filter(p => p && !propagatedTo.includes(p))
+    if (propagatedTo.length === 0) {
+        return { propagatedTo: [], ...(failed.length > 0 ? { failedPlatforms: failed } : {}), warning: CANONICAL_ONLY_WARNING }
+    }
+    if (failed.length > 0) {
+        return {
+            propagatedTo,
+            failedPlatforms: failed,
+            warning: `Some platforms could not be updated: ${failed.join(', ')}. The canonical collection was saved.`
+        }
+    }
+    return { propagatedTo }
 }
 
 async function migrateRuleUrls(conn, account, oldUrl, newUrl, manifest, write) {
@@ -356,97 +402,21 @@ async function migrateRuleUrls(conn, account, oldUrl, newUrl, manifest, write) {
 }
 
 // addonActions: [{ url, action }] rows riding the canonical write's transaction.
-async function writeCanonicalAddons(account, addons, addonActions = [], migration = null) {
+async function writeCanonicalAddons(account, addons, addonActions = [], migration = null, reconciler = null) {
     const accountId = account.account_id
     const syncUser = account.sync_user || ''
     if (migration) await migrateRuleUrls(db, account, ...migration, false)
-    // Write boundary gates: entry, immediately before the Stremio platform write and
-    // before the canonical store write, so a mid-request block performs neither.
+    // Write gates: account state is re-checked immediately before the canonical
+    // write (and each platform write), so a mid-request block writes neither.
     await assertAccountActive(syncUser)
     assertWritablePrimary()
-    const cred = await getLatestStremioCredential(accountId, syncUser)
 
-    // Stremio Hubs write through to Stremio (the mature path). Filter to the Stremio
-    // credential so a Nuvio/Hydra cred isn't mis-used as a Stremio authKey. The same
-    // bug class fixed on the read side in getCanonicalAddons. Scoped to sync_user so a
-    // poisoned api-key mapping can't push to another user's Stremio collection.
-    let stremioWriteThrough = false
-    if (cred?.auth_key) {
-        const mixed = await db.get(
-            "SELECT 1 FROM server_credentials WHERE account_id = $1 AND sync_user = $2 AND credential_type IN ('nuvio', 'hydra') LIMIT 1",
-            [accountId, syncUser]
-        )
-        if (mixed) {
-            logger.warn({ category: 'Hydra' }, `[${accountId}] Account has both Stremio and non-Stremio credentials; inbound writes go to Stremio and may bypass the non-Stremio setup.`)
-        }
-        const authKey = decrypt(cred.auth_key, FALLBACK_KEYS)
-        if (!authKey) throw new Error('Failed to decrypt credentials')
-        // R8: NO Hydra bypass — the write-through enforces the canonical login's own
-        // destination policy (platform-wide stremio entries AND the exact canonical
-        // connection id resolved from the credential). Ambiguous identity fails
-        // closed: fall through to the canonical-store path below rather than guess a
-        // login or ship an unfiltered list.
-        const identity = await resolveStremioConnectionIdentity(accountId, syncUser, authKey)
-        const policyByUrl = await loadCanonicalDestinations(accountId, syncUser)
-        const needsExactIdentity = [...policyByUrl.values()].some(policy => policy?.excludedConnections?.length > 0)
-        if (identity.ambiguous || (identity.legacy && needsExactIdentity)) {
-            logger.warn({ category: 'Hydra' }, `[${accountId}] Ambiguous canonical Stremio identity (several connection ids claim the account-level key); failing closed to the canonical store instead of a policy-blind Stremio write.`)
-        } else {
-            const target = { platform: 'stremio', connectionId: identity.connectionId }
-            const excludedUrls = new Set()
-            for (const [url, destinations] of policyByUrl) {
-                if (isExcludedFromDestinations(destinations, target)) excludedUrls.add(url)
-            }
-            const kept = []
-            for (const a of addons) {
-                const url = normalizeAddonUrl(a?.transportUrl || a?.url || '').toLowerCase()
-                if (url && excludedUrls.has(url)) continue
-                kept.push(a)
-            }
-            if (kept.length === 0 && (addons || []).length > 0) {
-                logger.info({ category: 'Hydra' }, `[${accountId}] Empty Stremio write-through authorized: every inbound addon is deliberately excluded by destination policy.`)
-            }
-            const { createStremioDriver } = await import('../providers/stremio-driver.js')
-            const driver = createStremioDriver()
-            // R9: the provider wire carries projected provider data only — strip the
-            // internal destination policy before the driver. Stremio has no disabled
-            // state, so a disabled row would land as installed.
-            const wireRows = kept.filter(a => (a?.flags?.enabled ?? a?.enabled) !== false).map(a => {
-                if (!a?.destinations) return a
-                const { destinations, ...rest } = a
-                return rest
-            })
-            try {
-                await assertAccountActive(syncUser)
-                await driver.writeAddons(authKey, wireRows)
-            } finally {
-                // A failed or timed-out Set may still have landed.
-                invalidateCanonicalAddons(accountId, syncUser)
-            }
-            stremioWriteThrough = true
-        }
-    }
-    if (stremioWriteThrough) {
-        if (addonActions.length > 0 || migration) {
-            await db.tx(async tx => {
-                if (addonActions.length > 0) await recordAddonActions(tx, { syncUser, accountId, entries: addonActions })
-                if (migration) await migrateRuleUrls(tx, account, ...migration, true)
-            })
-        }
-        return 'stremio'
-    }
-
-    // Non-Stremio Hub (Nuvio-only / local-only): the inbound write lands in the
-    // server-readable canonical store. The client folds it into the Hub on its next
-    // sync via a three-way merge; the server stays a dumb store, the client is the
-    // single merger (D2). Midnight-safe: writeEncryptedIfChanged compares plaintext
-    // and no-ops when unchanged. The row is upserted first so an inbound write to an
-    // account the client has synced at least once always lands.
+    // 1. Canonical store first, on every platform, before any target is written.
     await assertAccountActive(syncUser)
     const now = Date.now()
-    // WHERE scoped to sync_user: if the row is owned by another user (the account_id PK already
-    // exists), this update matches nothing rather than overwriting their canonical list.
     await db.tx(async (tx) => {
+        // Upsert first so the write always lands; the update is scoped to sync_user
+        // so another owner's row (account_id is the PK) is never overwritten.
         await tx.run(
             db.type === 'postgres'
                 ? 'INSERT INTO account_canonical_addons (account_id, sync_user, updated_at) VALUES ($1, $2, $3) ON CONFLICT (account_id) DO NOTHING'
@@ -466,7 +436,110 @@ async function writeCanonicalAddons(account, addons, addonActions = [], migratio
         if (migration) await migrateRuleUrls(tx, account, ...migration, true)
     })
     invalidateCanonicalAddons(accountId, syncUser)
-    return 'canonical'
+
+    // 2. Fan out per enabled connection. Each leg owns its own failure: a Stremio
+    // failure never discards a Nuvio success, and propagatedTo reports what landed.
+    const propagatedTo = []
+    const failedPlatforms = []
+    const pushPlatform = (platform) => {
+        if (platform && !propagatedTo.includes(platform)) propagatedTo.push(platform)
+    }
+    const failPlatform = (platform) => {
+        if (platform && !failedPlatforms.includes(platform)) failedPlatforms.push(platform)
+    }
+
+    // Stremio leg: policy is enforced (R8), and the Stremio write lock is held only
+    // around the actual Stremio write, never around native legs.
+    const cred = await getLatestStremioCredential(accountId, syncUser)
+    if (cred?.auth_key) {
+        const authKey = decrypt(cred.auth_key, FALLBACK_KEYS)
+        if (!authKey) throw new Error('Failed to decrypt credentials')
+        // Ambiguous identity fails closed rather than guessing a login.
+        const identity = await resolveStremioConnectionIdentity(accountId, syncUser, authKey)
+        const policyByUrl = await loadCanonicalDestinations(accountId, syncUser)
+        const needsExactIdentity = [...policyByUrl.values()].some(policy => policy?.excludedConnections?.length > 0)
+        if (identity.ambiguous || (identity.legacy && needsExactIdentity)) {
+            logger.warn({ category: 'Hydra' }, `[${accountId}] Ambiguous canonical Stremio identity (several connection ids claim the account-level key); skipping the Stremio write instead of a policy-blind one.`)
+        } else {
+            const target = { platform: 'stremio', connectionId: identity.connectionId }
+            const excludedUrls = new Set()
+            for (const [url, destinations] of policyByUrl) {
+                if (isExcludedFromDestinations(destinations, target)) excludedUrls.add(url)
+            }
+            const kept = []
+            for (const a of addons) {
+                const url = normalizeAddonUrl(a?.transportUrl || a?.url || '').toLowerCase()
+                if (url && excludedUrls.has(url)) continue
+                kept.push(a)
+            }
+            if (kept.length === 0 && (addons || []).length > 0) {
+                logger.info({ category: 'Hydra' }, `[${accountId}] Empty Stremio write-through authorized: every inbound addon is deliberately excluded by destination policy.`)
+            }
+            const { createStremioDriver } = await import('../providers/stremio-driver.js')
+            const driver = createStremioDriver()
+            // R9: strip internal destination policy; Stremio has no disabled state.
+            const wireRows = kept.filter(a => (a?.flags?.enabled ?? a?.enabled) !== false).map(a => {
+                if (!a?.destinations) return a
+                const rest = { ...a }
+                delete rest.destinations
+                return rest
+            })
+            try {
+                await withStremioWriteLock({ accountId, authKey }, async () => {
+                    await assertAccountActive(syncUser)
+                    await driver.writeAddons(authKey, wireRows)
+                })
+                pushPlatform('stremio')
+            } catch (err) {
+                if (err instanceof AuthStateError || err instanceof StateUnavailableError || err instanceof ReadOnlyReplicaError) throw err
+                // Never swallow a write error: the platform is reported as failed and
+                // the request fails below when nothing else propagated.
+                logger.warn({ category: 'Hydra' }, `[${accountId}] Stremio write-through failed after the canonical write: ${err.message}`)
+                failPlatform('stremio')
+            } finally {
+                // A failed or timed-out Set may still have landed.
+                invalidateCanonicalAddons(accountId, syncUser)
+                invalidateAccountLiveRead(accountId)
+                // Wave 1's platformRead cache must never serve pre-write native rows.
+                invalidateAccountPlatformReads(accountId)
+            }
+        }
+    }
+
+    // Native legs: the reconciler projects policy per connection (SC-20) and
+    // isolates failures, so one platform never discards another's success (SC-19).
+    if (reconciler?.enforceAccount) {
+        let targets = []
+        try {
+            const connections = await reconciler.resolveConnections(accountId, syncUser)
+            targets = (connections || []).filter(c => c.enabled && c.platform !== 'stremio' && c.platform !== 'realstream')
+            if (targets.length > 0) {
+                const enforced = graftStoredDestinations(addons, await loadCanonicalDestinations(accountId, syncUser))
+                const outcome = await reconciler.enforceAccount(accountId, targets, enforced, { canWrite: () => ownerCanWriteOrFail(syncUser) })
+                const synced = new Set(outcome?.synced || [])
+                for (const platform of synced) pushPlatform(platform)
+                // A non-empty list is a real write: a target that did not sync is a
+                // partial failure. An empty list is a deliberate clear the reconciler skips.
+                if (addons.length > 0) {
+                    for (const target of targets) if (!synced.has(target.platform)) failPlatform(target.platform)
+                }
+            }
+        } catch (err) {
+            if (err instanceof AuthStateError || err instanceof StateUnavailableError || err instanceof ReadOnlyReplicaError) throw err
+            logger.warn({ category: 'Hydra' }, `[${accountId}] Native propagation after the canonical write failed: ${err.message}`)
+            for (const target of targets) failPlatform(target.platform)
+        } finally {
+            invalidateAccountPlatformReads(accountId)
+        }
+    }
+
+    // A canonical-only write is allowed (warning); a write that had targets and
+    // reached none is a real failure, never a fake 200.
+    if (propagatedTo.length === 0 && failedPlatforms.length > 0) {
+        throw new Error(`Addon propagation failed for ${failedPlatforms.join(', ')}`)
+    }
+
+    return { propagatedTo, failedPlatforms }
 }
 
 export async function validateManifest(manifestUrl) {
@@ -485,7 +558,13 @@ export async function validateManifest(manifestUrl) {
         throw err
     }
     if (!res.ok) {
-        return { valid: false, errors: [`Manifest fetch returned HTTP ${res.status}`] }
+        const retryAfter = res.headers.get('retry-after')
+        return {
+            valid: false,
+            errors: [`Manifest fetch returned HTTP ${res.status}`],
+            upstreamStatus: res.status,
+            retryAfter: retryAfter && /^\d{1,6}$/.test(retryAfter.trim()) ? retryAfter.trim() : undefined
+        }
     }
     let manifest
     try {
@@ -502,6 +581,16 @@ export async function validateManifest(manifestUrl) {
     if (!Array.isArray(manifest.types) || manifest.types.length === 0) errors.push('Missing or empty "types"')
 
     return { valid: errors.length === 0, errors: errors.length > 0 ? errors : undefined, manifest }
+}
+
+function manifestFailure(reply, result, message) {
+    if (result.upstreamStatus === 429 || result.upstreamStatus === 503) {
+        reply.code(503)
+        if (result.retryAfter) reply.header('Retry-After', result.retryAfter)
+        return { error: 'upstream_unavailable', message: 'The addon server is rate limiting or unavailable. Try again shortly.' }
+    }
+    reply.code(400)
+    return { error: 'bad_request', message }
 }
 
 export function registerHydraRoutes(fastify, reconciler = null) {
@@ -530,22 +619,77 @@ export function registerHydraRoutes(fastify, reconciler = null) {
         const logo = isValidLogoUrl(request.body?.logo) ? request.body.logo : null
         const syncUser = account.sync_user || ''
         const now = Date.now()
+        // A stable client id lets one app own its row; absent, identity stays name-based.
+        // Long ids are hashed in full so ids differing past the cutoff never collide.
+        const rawSubscriberId = typeof request.body?.subscriberId === 'string' && request.body.subscriberId.trim()
+            ? request.body.subscriberId.trim()
+            : null
+        const subscriberId = rawSubscriberId === null
+            ? null
+            : rawSubscriberId.length > 200
+                ? `sha256:${createHash('sha256').update(rawSubscriberId).digest('hex')}`
+                : rawSubscriberId
 
-        // Scoped to the key owner: another user's row for the same accountId is never
-        // updated, and the owner-qualified id cannot collide with (or be squatted by) it.
-        const updated = await db.run(
-            'UPDATE hydra_subscribers SET logo = $1, last_seen_at = $2 WHERE account_id = $3 AND sync_user = $4 AND name = $5',
-            [logo, now, account.account_id, syncUser, name]
-        )
-        if (!updated?.changes) {
-            await db.run(
-                `INSERT INTO hydra_subscribers (id, account_id, sync_user, name, logo, created_at, last_seen_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (id) DO NOTHING`,
-                [JSON.stringify([syncUser, account.account_id, name]), account.account_id, syncUser, name, logo, now, now]
+        // One transaction per register: the read-modify-write below can never race
+        // another register with the same subscriberId into duplicate rows.
+        return await db.tx(async tx => {
+            if (subscriberId) {
+                const existing = await tx.get(
+                    'SELECT id FROM hydra_subscribers WHERE account_id = $1 AND sync_user = $2 AND subscriber_id = $3 LIMIT 1',
+                    [account.account_id, syncUser, subscriberId]
+                )
+                if (existing) {
+                    await tx.run('UPDATE hydra_subscribers SET name = $1, logo = $2, last_seen_at = $3 WHERE id = $4', [name, logo, now, existing.id])
+                } else {
+                    // One-time adoption of a name-only row so an upgraded app keeps its card;
+                    // a row already owned by another id is never touched.
+                    const legacy = await tx.get(
+                        'SELECT id FROM hydra_subscribers WHERE account_id = $1 AND sync_user = $2 AND name = $3 AND subscriber_id IS NULL ORDER BY created_at ASC LIMIT 1',
+                        [account.account_id, syncUser, name]
+                    )
+                    let adopted = null
+                    if (legacy) {
+                        try {
+                            adopted = await tx.bestEffort(() => tx.run('UPDATE hydra_subscribers SET subscriber_id = $1, logo = $2, last_seen_at = $3 WHERE id = $4 AND subscriber_id IS NULL', [subscriberId, logo, now, legacy.id]))
+                        } catch (err) {
+                            if (!isUniqueViolation(err)) throw err
+                        }
+                    }
+                    if (!adopted?.changes) {
+                        // The unique index makes this the last writer for a subscriberId; DO NOTHING
+                        // covers every conflict, then the winner row is updated below.
+                        await tx.run(
+                            `INSERT INTO hydra_subscribers (id, account_id, sync_user, name, logo, created_at, last_seen_at, subscriber_id)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                             ON CONFLICT DO NOTHING`,
+                            [JSON.stringify([syncUser, account.account_id, 'sid', subscriberId]), account.account_id, syncUser, name, logo, now, now, subscriberId]
+                        )
+                        const winner = await tx.get(
+                            'SELECT id FROM hydra_subscribers WHERE account_id = $1 AND sync_user = $2 AND subscriber_id = $3 LIMIT 1',
+                            [account.account_id, syncUser, subscriberId]
+                        )
+                        if (winner) await tx.run('UPDATE hydra_subscribers SET name = $1, logo = $2, last_seen_at = $3 WHERE id = $4', [name, logo, now, winner.id])
+                    }
+                }
+                return { ok: true, subscriberId }
+            }
+
+            // Scoped to the key owner: another user's row for the same accountId is never
+            // updated. Rows claimed by a stable id belong to that app and are left alone.
+            const updated = await tx.run(
+                'UPDATE hydra_subscribers SET logo = $1, last_seen_at = $2 WHERE account_id = $3 AND sync_user = $4 AND name = $5 AND subscriber_id IS NULL',
+                [logo, now, account.account_id, syncUser, name]
             )
-        }
-        return { ok: true }
+            if (!updated?.changes) {
+                await tx.run(
+                    `INSERT INTO hydra_subscribers (id, account_id, sync_user, name, logo, created_at, last_seen_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (id) DO NOTHING`,
+                    [JSON.stringify([syncUser, account.account_id, name]), account.account_id, syncUser, name, logo, now, now]
+                )
+            }
+            return { ok: true }
+        })
     })
 
     fastify.get('/hydra/version', {
@@ -554,11 +698,12 @@ export function registerHydraRoutes(fastify, reconciler = null) {
         const account = await lookupAccountByApiKey(request, reply)
         if (!account) return
         try {
-            const raw = await getCanonicalAddonsCached(account.account_id, account.sync_user)
+            const raw = await getCanonicalAddonsCached(account.account_id, account.sync_user, reconciler)
             const { version } = hydraDerivedView(raw)
             stampSubscriberActivity(account, 'pull')
             return { version }
-        } catch {
+        } catch (err) {
+            logger.error({ err, category: 'Hydra', accountId: account.account_id }, 'Hydra version read failed')
             reply.code(503).header('Retry-After', '30')
             return UNAVAILABLE
         }
@@ -571,11 +716,12 @@ export function registerHydraRoutes(fastify, reconciler = null) {
         if (!account) return
 
         try {
-            const raw = await getCanonicalAddonsCached(account.account_id, account.sync_user)
+            const raw = await getCanonicalAddonsCached(account.account_id, account.sync_user, reconciler)
             const { addons } = hydraDerivedView(raw)
             stampSubscriberActivity(account, 'pull')
             return { addons }
-        } catch {
+        } catch (err) {
+            logger.error({ err, category: 'Hydra', accountId: account.account_id }, 'Hydra addon read failed')
             reply.code(503).header('Retry-After', '30')
             return UNAVAILABLE
         }
@@ -597,14 +743,12 @@ export function registerHydraRoutes(fastify, reconciler = null) {
 
         try {
             // The manifest fetch is the slow part: validate before taking the account lock.
-            const { valid, manifest } = await validateManifest(url)
-            if (!valid) {
-                reply.code(400)
-                return { error: 'bad_request', message: 'Failed to fetch valid manifest from URL' }
-            }
+            const result = await validateManifest(url)
+            if (!result.valid) return manifestFailure(reply, result, 'Failed to fetch valid manifest from URL')
+            const { manifest } = result
 
             return await withHydraAccountLock(account, async () => {
-                const current = await readFreshCanonical(account, reply)
+                const current = await readFreshCanonical(account, reply, reconciler)
                 if (!current) return UNAVAILABLE
 
                 const norm = normalizeAddonUrl(url)
@@ -617,17 +761,18 @@ export function registerHydraRoutes(fastify, reconciler = null) {
                         entries: installEntries(url, present)
                     }))
                     const addons = current.map(toHydraAddon).filter(Boolean)
-                    return { addons, ...propagationFields(await stremioCredentialMode(account.account_id, account.sync_user || '')) }
+                    return { addons, ...propagationFields(await currentPlatformMembership(account, reconciler)) }
                 }
 
                 const newAddon = { transportUrl: url, manifest }
                 const updated = [...current, newAddon]
-                const mode = await writeCanonicalAddons(account, updated, [{ url, action: 'install' }])
+                const propagation = await writeCanonicalAddons(account, updated, [{ url, action: 'install' }], null, reconciler)
 
-                return { addons: updated.map(toHydraAddon).filter(Boolean), ...propagationFields(mode) }
+                return { addons: updated.map(toHydraAddon).filter(Boolean), ...propagationFields(propagation.propagatedTo, propagation.failedPlatforms) }
             })
         } catch (err) {
             if (err instanceof AuthStateError || err instanceof StateUnavailableError || err instanceof ReadOnlyReplicaError) throw err
+            logger.error({ err, category: 'Hydra', accountId: account.account_id }, 'Hydra addon install failed')
             reply.code(500)
             return { error: 'internal_error', message: 'Failed to install addon' }
         }
@@ -649,7 +794,7 @@ export function registerHydraRoutes(fastify, reconciler = null) {
 
         try {
             return await withHydraAccountLock(account, async () => {
-                const current = await readFreshCanonical(account, reply)
+                const current = await readFreshCanonical(account, reply, reconciler)
                 if (!current) return UNAVAILABLE
 
                 const norm = normalizeAddonUrl(url)
@@ -661,11 +806,12 @@ export function registerHydraRoutes(fastify, reconciler = null) {
                     return { error: 'not_found', message: 'Addon not installed' }
                 }
 
-                const mode = await writeCanonicalAddons(account, filtered, [{ url, action: 'delete' }])
-                return { addons: filtered.map(toHydraAddon).filter(Boolean), ...propagationFields(mode) }
+                const propagation = await writeCanonicalAddons(account, filtered, [{ url, action: 'delete' }], null, reconciler)
+                return { addons: filtered.map(toHydraAddon).filter(Boolean), ...propagationFields(propagation.propagatedTo, propagation.failedPlatforms) }
             })
         } catch (err) {
             if (err instanceof AuthStateError || err instanceof StateUnavailableError || err instanceof ReadOnlyReplicaError) throw err
+            logger.error({ err, category: 'Hydra', accountId: account.account_id }, 'Hydra addon removal failed')
             reply.code(500)
             return { error: 'internal_error', message: 'Failed to remove addon' }
         }
@@ -699,7 +845,7 @@ export function registerHydraRoutes(fastify, reconciler = null) {
 
         try {
             return await withHydraAccountLock(account, async () => {
-                const current = await readFreshCanonical(account, reply)
+                const current = await readFreshCanonical(account, reply, reconciler)
                 if (!current) return UNAVAILABLE
 
                 // Tolerant of both wire shapes: spec-flat ({transportUrl, name, ...}) and the
@@ -722,11 +868,12 @@ export function registerHydraRoutes(fastify, reconciler = null) {
                     return { error: 'conflict', message: 'Refusing to clear a non-empty addon collection. Remove addons individually.' }
                 }
 
-                const mode = await writeCanonicalAddons(account, normalized)
-                return { addons: normalized.map(toHydraAddon).filter(Boolean), ...propagationFields(mode) }
+                const propagation = await writeCanonicalAddons(account, normalized, [], null, reconciler)
+                return { addons: normalized.map(toHydraAddon).filter(Boolean), ...propagationFields(propagation.propagatedTo, propagation.failedPlatforms) }
             })
         } catch (err) {
             if (err instanceof AuthStateError || err instanceof StateUnavailableError || err instanceof ReadOnlyReplicaError) throw err
+            logger.error({ err, category: 'Hydra', accountId: account.account_id }, 'Hydra addon collection replace failed')
             reply.code(500)
             return { error: 'internal_error', message: 'Failed to replace addon collection' }
         }
@@ -784,7 +931,7 @@ export function registerHydraRoutes(fastify, reconciler = null) {
             // fetch is the slow part and must not block other writers on the account.
             let fetchUrl = addonUrl
             if (!fetchUrl) {
-                const preRead = await readFreshCanonical(account, reply)
+                const preRead = await readFreshCanonical(account, reply, reconciler)
                 if (!preRead) return UNAVAILABLE
                 const matches = preRead.filter(a => (a.manifest?.id || a.id) === addonId)
                 if (matches.length > 1 && aiostreamsIdentity(matches[0].transportUrl || matches[0].url || '')) {
@@ -799,14 +946,12 @@ export function registerHydraRoutes(fastify, reconciler = null) {
                 fetchUrl = existing.transportUrl || existing.url
             }
 
-            const { valid, manifest } = await validateManifest(fetchUrl)
-            if (!valid) {
-                reply.code(400)
-                return { error: 'bad_request', message: 'Failed to fetch valid manifest from URL' }
-            }
+            const validation = await validateManifest(fetchUrl)
+            if (!validation.valid) return manifestFailure(reply, validation, 'Failed to fetch valid manifest from URL')
+            const { manifest } = validation
 
             const result = await withHydraAccountLock(account, async () => {
-                const current = await readFreshCanonical(account, reply)
+                const current = await readFreshCanonical(account, reply, reconciler)
                 if (!current) return UNAVAILABLE
 
                 const target = normalizeAddonUrl(fetchUrl)
@@ -847,36 +992,24 @@ export function registerHydraRoutes(fastify, reconciler = null) {
 
                 const oldUrl = matchIdx >= 0 ? (current[matchIdx].transportUrl || current[matchIdx].url) : null
                 const migration = oldUrl && normalizeAddonUrl(oldUrl) !== target ? [oldUrl, fetchUrl, manifest] : null
-                const mode = await writeCanonicalAddons(account, updated, actions, migration)
-                return { updated, mode }
+                const propagation = await writeCanonicalAddons(account, updated, actions, migration, reconciler)
+                // `mode` keeps the pre-Wave-2 wire shape for AIOM/AIOS consumers;
+                // `propagatedTo` is the platform-neutral replacement.
+                return {
+                    updated,
+                    propagatedTo: propagation.propagatedTo,
+                    failedPlatforms: propagation.failedPlatforms,
+                    mode: propagation.propagatedTo.includes('stremio') ? 'stremio' : 'canonical'
+                }
             })
             if (result === UNAVAILABLE) return UNAVAILABLE
             if (result.error) return result
             stampSubscriberActivity(account, 'push')
 
-            // Fan-outs run one at a time per account and each enforces the canonical state read inside its own turn.
-            if (reconciler) {
-                try {
-                    await withHydraFanoutLock(account, async () => {
-                        const connections = await reconciler.resolveConnections(account.account_id, account.sync_user)
-                        const targets = connections.filter(c => c.enabled)
-                        if (targets.length > 0) {
-                            const live = await getCanonicalAddons(account.account_id, account.sync_user)
-                            const enforced = graftStoredDestinations(live, await loadCanonicalDestinations(account.account_id, account.sync_user))
-                            await reconciler.enforceAccount(account.account_id, targets, enforced, { canWrite: () => ownerCanWriteOrFail(account.sync_user) })
-                        }
-                    })
-                } catch (e) {
-                    // Typed account-state refusals must reach the route's error mapping,
-                    // not collapse into a propagation warning.
-                    if (e instanceof AuthStateError || e instanceof StateUnavailableError || e instanceof ReadOnlyReplicaError) throw e
-                    logger.warn({ category: 'Hydra' }, `[${account.account_id}] Cross-platform propagation after reinstall failed: ${e.message}`)
-                }
-            }
-
-            return { addons: result.updated.map(toHydraAddon).filter(Boolean), ...propagationFields(result.mode) }
+            return { addons: result.updated.map(toHydraAddon).filter(Boolean), ...propagationFields(result.propagatedTo, result.failedPlatforms), mode: result.mode }
         } catch (err) {
             if (err instanceof AuthStateError || err instanceof StateUnavailableError || err instanceof ReadOnlyReplicaError) throw err
+            logger.error({ err, category: 'Hydra', accountId: account.account_id }, 'Hydra addon reinstall failed')
             reply.code(500)
             return { error: 'internal_error', message: 'Failed to reinstall addon' }
         }
@@ -890,14 +1023,16 @@ export function registerHydraRoutes(fastify, reconciler = null) {
         if (!account) return
         assertWritablePrimary()
 
-        const current = await readFreshCanonical(account, reply)
-        if (!current) return UNAVAILABLE
-
         try {
-            await writeCanonicalAddons(account, current)
-            return { synced: true, addonCount: current.length }
+            return await withHydraAccountLock(account, async () => {
+                const current = await readFreshCanonical(account, reply, reconciler)
+                if (!current) return UNAVAILABLE
+                await writeCanonicalAddons(account, current, [], null, reconciler)
+                return { synced: true, addonCount: current.length }
+            })
         } catch (err) {
             if (err instanceof AuthStateError || err instanceof StateUnavailableError || err instanceof ReadOnlyReplicaError) throw err
+            logger.error({ err, category: 'Hydra', accountId: account.account_id }, 'Hydra sync failed')
             reply.code(500)
             return { error: 'internal_error', message: 'Sync failed' }
         }
@@ -918,8 +1053,13 @@ export function registerHydraRoutes(fastify, reconciler = null) {
 
         try {
             const result = await validateManifest(manifestUrl)
+            if (!result.valid && (result.upstreamStatus === 429 || result.upstreamStatus === 503)) {
+                reply.code(503)
+                if (result.retryAfter) reply.header('Retry-After', result.retryAfter)
+            }
             return result
-        } catch {
+        } catch (err) {
+            logger.error({ err, category: 'Hydra' }, 'Hydra manifest validation failed')
             reply.code(500)
             return { error: 'internal_error', message: 'Manifest validation failed' }
         }
@@ -973,8 +1113,9 @@ export function registerHydraRoutes(fastify, reconciler = null) {
             }
         }
 
-        const apiKey = request.headers['x-api-key']
-        const authHeaders = apiKey ? { 'X-API-Key': apiKey } : {}
+        // The caller's own account key is never forwarded: only an explicit target credential is.
+        const targetApiKey = typeof request.body?.apiKey === 'string' ? request.body.apiKey.slice(0, 512) : ''
+        const authHeaders = targetApiKey ? { 'X-API-Key': targetApiKey } : {}
         const testManifestUrl = 'https://example.com/test-hydra-compliance/manifest.json'
 
         const encodedUrl = encodeURIComponent(testManifestUrl)

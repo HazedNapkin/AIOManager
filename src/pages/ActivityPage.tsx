@@ -26,7 +26,7 @@ import { useSyncStore } from '@/store/syncStore'
 import { useWatchEventStore } from '@/store/watchEventStore'
 import { useUIStore } from '@/store/uiStore'
 import { ActivityItemSkeleton } from '@/components/ui/skeleton'
-import { nuvioProgressKey, getCachedCinemetaName, watchContextKey, peerLoginLabel, canonicalStremioConnections } from '@/lib/activity-utils'
+import { getCachedCinemetaName, watchContextKey, peerLoginLabel, canonicalStremioConnections, historyEntryToActivityItem } from '@/lib/activity-utils'
 import { continueWatchingPosterFor, continueWatchingPosterIndex } from '@/lib/activity-cw-poster'
 import { activitySearchHaystack, activityItemTimeMs } from '@/lib/activity-search-cache'
 import { continueWatchingRail } from '@/lib/activity-continue-watching'
@@ -34,7 +34,7 @@ import { rollupMinutes } from '@/lib/activity-hours'
 import { useSettledOnce } from '@/hooks/useSettledSignal'
 import { useActivityMetadata } from '@/hooks/useActivityMetadata'
 import { activityHistoryRows } from '@/lib/activity-history-rows'
-import { planEpisodeBitfieldDelete, verifyEpisodeDeleteReadback } from '@/lib/episode-bitfield-delete'
+import { needsEpisodeCatalog, planEpisodeBitfieldDelete, verifyEpisodeDeleteReadback } from '@/lib/episode-bitfield-delete'
 import { isEpisodeScopedDelete, hasPendingRemoteDelete } from '@/lib/activity-delete-routing'
 import { clearStremioRowHistory } from '@/lib/stremio-history-delete'
 import { UNSAFE_EPISODE_LIST } from '@/lib/stremio-bitfield-guard'
@@ -147,18 +147,22 @@ async function deleteNuvioWatchItems(account: Account, items: ActivityItem[]): P
             if (i.episode != null) { k.season = i.season ?? 1; k.episode = i.episode }
             return k
         })
-        const progressKeys = group.items.map(i => nuvioProgressKey(i.itemId, i.season, i.episode))
         try {
-            let token = getCachedNuvioToken(group.conn.id)
+            const scope = { accountId: account.id, baseUrl: group.conn.credentials?.baseUrl }
+            let token = getCachedNuvioToken(group.conn.id, scope)
             if (!token) {
                 token = await fetchConnectionToken(account.id, group.conn.id, 'nuvio')
-                setCachedNuvioToken(group.conn.id, token)
+                setCachedNuvioToken(group.conn.id, token, scope)
             }
             const driver = nuvioDriverFor(group.conn)
             const profileId = token.profileId ?? group.conn.credentials?.profileId
-            await driver.deleteWatchHistory(token.accessToken, historyKeys, profileId)
-            await driver.deleteWatchProgress(token.accessToken, progressKeys, profileId)
-            trace('activityDelete', 'nuvio.connection.ok', { accountId: account.id, connectionId: group.conn.id, historyKeys: historyKeys.length, progressKeys: progressKeys.length })
+            const remaining = await driver.deleteWatchItems(token.accessToken, historyKeys, profileId)
+            const unconfirmed = group.items.filter((_, index) => remaining[index])
+            if (unconfirmed.length > 0) {
+                ok = false
+                keptItems.push(...unconfirmed)
+            }
+            trace('activityDelete', 'nuvio.connection.readback', { accountId: account.id, connectionId: group.conn.id, requested: historyKeys.length, kept: unconfirmed.length })
         } catch (e) {
             if (import.meta.env.DEV) console.error('[Activity] Nuvio delete failed:', e)
             trace('activityDelete', 'nuvio.connection.error', { accountId: account.id, connectionId: group.conn.id, status: (e as { status?: number })?.status, error: (e as Error)?.message })
@@ -218,7 +222,7 @@ export function ActivityPage() {
     const { dismissedItems: dismissedContinueWatching } = useDiscoveryPrefs(CONTINUE_WATCHING_CONTEXT)
 
     const [activeView, setActiveView] = useState<'feed' | 'foryou'>('feed')
-    const { history: watchHistory, inProgress, refreshMedia, mediaIssues, mediaSettling } = useWatchHistory(undefined, true, activeView === 'foryou' ? NO_SESSION_POLL : undefined)
+    const { history: watchHistory, undatedSeriesTime, inProgress, refreshMedia, mediaIssues, mediaSettling } = useWatchHistory(undefined, true, activeView === 'foryou' ? NO_SESSION_POLL : undefined)
     const [forYouAccountId, setForYouAccountId] = useState<string | null>(null)
 
     // Convert to ActivityItem[] for existing feed components. Backfilled episodes (recovered from the
@@ -228,7 +232,7 @@ export function ActivityPage() {
     // watch dates at all, so they are kept for the dedicated imported group below instead of leaking
     // into the dated chronology as a phantom watch on the import date.
     // Raw watch rows for header hours (hoursSource) are the same rows and runtime source Metrics uses.
-    const { sourceHistory, hoursSource } = useMemo(() => activityHistoryRows(watchHistory), [watchHistory])
+    const { sourceHistory, hoursSource: datedHoursSource } = useMemo(() => activityHistoryRows(watchHistory), [watchHistory])
     const history = useActivityMetadata(sourceHistory)
 
     // Split for presentation only: the dated chronology and day metrics see genuinely dated
@@ -459,9 +463,21 @@ export function ActivityPage() {
         }
     }, [accountOptions, userFilter, handleUserFilterChange])
 
+    const undatedHoursRows = useMemo(
+        () => timeFilter === 'all' ? undatedSeriesTime.map(historyEntryToActivityItem) : [],
+        [timeFilter, undatedSeriesTime],
+    )
+    const hoursSource = useMemo(
+        () => undatedHoursRows.length ? [...datedHoursSource, ...undatedHoursRows] : datedHoursSource,
+        [datedHoursSource, undatedHoursRows],
+    )
+    const visibleUndatedHours = useMemo(() => undatedHoursRows.filter(matchesAccountAndSearch), [undatedHoursRows, matchesAccountAndSearch])
     const hoursScope = useMemo(
-        () => userFilter === 'all' && !searchTerm.trim() ? undefined : new Set(datedHistory.filter(matchesAccountAndSearch).map(item => item.id)),
-        [datedHistory, userFilter, searchTerm, matchesAccountAndSearch],
+        () => userFilter === 'all' && !searchTerm.trim() ? undefined : new Set([
+            ...datedHistory.filter(matchesAccountAndSearch).map(item => item.id),
+            ...visibleUndatedHours.map(item => item.id),
+        ]),
+        [datedHistory, userFilter, searchTerm, matchesAccountAndSearch, visibleUndatedHours],
     )
 
     const rollups = useWatchEventStore(s => s.rollups)
@@ -709,8 +725,10 @@ export function ActivityPage() {
                                     if (uncertainShows.has(item.itemId)) throw new Error('The previous deletion could not be verified')
                                     const checksStarted = Date.now()
                                     const prior = rowsById.get(item.itemId)
-                                    const resolved = await resolveFreshSeriesVideos(authKey, ctx, prior?.type || item.type, item.itemId)
-                                    const videos = resolved.kind === 'list' && resolved.writeGrade && Date.now() >= resolved.fetchedAt && Date.now() - resolved.fetchedAt <= 300_000 ? resolved.videos : null
+                                    const resolved = await needsEpisodeCatalog(prior)
+                                        ? await resolveFreshSeriesVideos(authKey, ctx, prior?.type || item.type, item.itemId)
+                                        : null
+                                    const videos = resolved?.kind === 'list' && resolved.writeGrade && Date.now() >= resolved.fetchedAt && Date.now() - resolved.fetchedAt <= 300_000 ? resolved.videos : null
                                     const freshRows = await stremioClient.getLibraryItemsByIds(authKey, [item.itemId], ctx, true)
                                     if (freshRows.length > 1 || (freshRows[0] && freshRows[0]._id !== item.itemId)) throw new Error('The item could not be verified')
                                     const row = freshRows[0]
@@ -735,12 +753,13 @@ export function ActivityPage() {
                                         trace('activityDelete', 'stremio.item.skip', { accountId, connectionId: group.connectionId, itemId: item.itemId, reason: 'nothing-remote' })
                                         return
                                     }
-                                    const initialHash = await watchFingerprint(videos!.map(video => video.id))
-                                    const assertFresh = async () => {
-                                        if (Date.now() < checksStarted || Date.now() - checksStarted > 60_000 || resolved.kind !== 'list' || Date.now() < resolved.fetchedAt || Date.now() - resolved.fetchedAt > 300_000) throw new Error(UNSAFE_EPISODE_LIST)
+                                    const requiresCatalog = plan.kind === 'rewrite' || plan.requiresCatalog
+                                    const initialHash = requiresCatalog && videos ? await watchFingerprint(videos.map(video => video.id)) : null
+                                    const assertFresh = requiresCatalog ? async () => {
+                                        if (Date.now() < checksStarted || Date.now() - checksStarted > 60_000 || initialHash === null || resolved?.kind !== 'list' || Date.now() < resolved.fetchedAt || Date.now() - resolved.fetchedAt > 300_000) throw new Error(UNSAFE_EPISODE_LIST)
                                         const latest = await resolveFreshSeriesVideos(authKey, ctx, prior?.type || item.type, item.itemId)
                                         if (latest.kind !== 'list' || !latest.writeGrade || latest.source !== resolved.source || await watchFingerprint(latest.videos.map(video => video.id)) !== initialHash || Date.now() < checksStarted || Date.now() - checksStarted > 60_000) throw new Error(UNSAFE_EPISODE_LIST)
-                                    }
+                                    } : undefined
                                     if (Date.now() < checksStarted || Date.now() - checksStarted > 60_000) {
                                         keptIds.add(item.id)
                                         countKeep(UNSAFE_EPISODE_LIST)
@@ -748,8 +767,12 @@ export function ActivityPage() {
                                         return
                                     }
                                     try {
-                                        await stremioClient.upsertLibraryItem(authKey, plan.rewritten, ctx, assertFresh)
-                                        const saved = await verifyEpisodeDeleteReadback(item.itemId, plan.rewritten, () => stremioClient.getLibraryItemsByIds(authKey, [item.itemId], ctx, true))
+                                        if (plan.kind === 'clear-resume') {
+                                            await stremioClient.pushLibraryItems(authKey, [plan.rewritten], ctx, assertFresh, { knownRows: row ? [row] : undefined })
+                                        } else {
+                                            await stremioClient.upsertLibraryItem(authKey, plan.rewritten, ctx, assertFresh)
+                                        }
+                                        const saved = await verifyEpisodeDeleteReadback(item.itemId, plan.rewritten, () => stremioClient.getLibraryItemsByIds(authKey, [item.itemId], ctx, true), plan.kind === 'clear-resume')
                                         if (!saved) {
                                             rowsById.delete(item.itemId)
                                             return
@@ -1194,6 +1217,7 @@ export function ActivityPage() {
                     history={filteredHistory}
                     allHistory={history}
                     hoursSource={hoursSource}
+                    undatedHoursRows={visibleUndatedHours}
                     rollupMinutes={headerRollupMinutes}
                     importedSummaries={importedSummaryItems}
                     settling={!historySettled}

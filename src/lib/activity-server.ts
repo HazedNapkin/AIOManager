@@ -114,6 +114,7 @@ export async function fetchAndMergeServerEvents(): Promise<number> {
     let totalMerged = 0
     let maxTs = since
     let offset = 0
+    let cursor: string | null = null
     let pullComplete = false
     const startTime = Date.now()
     const batch: ServerActivityEvent[] = []
@@ -121,8 +122,11 @@ export async function fetchAndMergeServerEvents(): Promise<number> {
     for (let page = 0; page < SERVER_EVENT_MAX_PAGES && Date.now() - startTime < SERVER_EVENT_MAX_TIME_MS; page++) {
         try {
             const sinceParam = since > 0 ? `&since=${since}` : ''
+            // Keyset once the server has offered a cursor; offset until then keeps older
+            // servers working unchanged.
+            const pageParam = cursor ? `&cursor=${encodeURIComponent(cursor)}` : `&offset=${offset}`
             const res = await fetchWithTimeout(
-                `${apiPath}/activity/events?limit=${SERVER_EVENT_PAGE_LIMIT}&offset=${offset}${sinceParam}`,
+                `${apiPath}/activity/events?limit=${SERVER_EVENT_PAGE_LIMIT}${pageParam}${sinceParam}`,
                 { headers: authHeaders }
             )
             if (!res.ok) break
@@ -135,7 +139,9 @@ export async function fetchAndMergeServerEvents(): Promise<number> {
 
             batch.push(...events)
             totalMerged += events.length
+            offset += events.length
             for (const e of events) if (e.timestamp > maxTs) maxTs = e.timestamp
+            cursor = typeof data.nextCursor === 'string' && data.nextCursor ? data.nextCursor : null
 
             if (batch.length >= MERGE_FLUSH_LIMIT) {
                 if (!await mergeServerEvents(batch, workspace)) return 0
@@ -143,7 +149,6 @@ export async function fetchAndMergeServerEvents(): Promise<number> {
             }
 
             if (!data.hasMore) { pullComplete = true; break }
-            offset += events.length
         } catch {
             break
         }
@@ -320,7 +325,7 @@ export async function syncCredentialsToServer(): Promise<number> {
         // Publish side effects (learned accounts, consumed transition notes) only while
         // STILL on the exact ownership that captured them.
         if (!ownershipValid()) return data.synced || 0
-        learnServerCredentialedAccounts(data.serverStremioCredentialedAccounts)
+        learnServerCredentialedAccounts(data.serverStremioCredentialedAccounts, data.serverCredentialedPlatforms)
         const acknowledged = new Set(acknowledgedTransitionAccounts(Object.keys(pending), data))
         for (const [accountId, note] of Object.entries(pending)) {
             if (acknowledged.has(accountId)) clearPendingStremioRepoint(accountId, note)

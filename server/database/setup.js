@@ -94,6 +94,13 @@ export async function initializeDatabase(fastify) {
       );
       CREATE INDEX IF NOT EXISTS idx_kv_store_history_key ON kv_store_history (key, archived_at DESC);
 
+      CREATE TABLE IF NOT EXISTS sync_checkpoint_watch_sections (
+        workspace TEXT NOT NULL REFERENCES kv_store(key) ON DELETE CASCADE,
+        revision TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (workspace, revision)
+      );
+
       CREATE TABLE IF NOT EXISTS autopilot_rules (
         id TEXT PRIMARY KEY,
         account_id TEXT,
@@ -249,6 +256,25 @@ export async function initializeDatabase(fastify) {
         }
     }
 
+    // Activity reads are scoped by sync_user and ordered by event_ts; the type
+    // filter rides the same key order, so PostgreSQL keeps those three scans.
+    const activityEventIndexes = db.type === 'postgres'
+        ? [
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_user_ts ON activity_events (sync_user, event_ts DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_user_account_ts ON activity_events (sync_user, account_id, event_ts DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_type ON activity_events (sync_user, event_type, event_ts DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_user_ts_id ON activity_events (sync_user, event_ts DESC, id DESC)`,
+        ]
+        : [
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_user_ts ON activity_events (sync_user, event_ts DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_account_ts ON activity_events (account_id, event_ts DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_type ON activity_events (sync_user, event_type, event_ts DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_user_account_ts ON activity_events (sync_user, account_id, event_ts DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_user_account_type_ts ON activity_events (sync_user, account_id, event_type, event_ts DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_source ON activity_events (sync_user, source, event_ts DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_events_user_ts_id ON activity_events (sync_user, event_ts DESC, id DESC)`,
+        ]
+
     await ensureTable('activity_events', `
       CREATE TABLE IF NOT EXISTS activity_events (
         id TEXT PRIMARY KEY,
@@ -274,14 +300,7 @@ export async function initializeDatabase(fastify) {
         metadata TEXT,
         source TEXT NOT NULL DEFAULT 'stremio'
       );
-    `, [
-        `CREATE INDEX IF NOT EXISTS idx_activity_events_user_ts ON activity_events (sync_user, event_ts DESC)`,
-        `CREATE INDEX IF NOT EXISTS idx_activity_events_account_ts ON activity_events (account_id, event_ts DESC)`,
-        `CREATE INDEX IF NOT EXISTS idx_activity_events_type ON activity_events (sync_user, event_type, event_ts DESC)`,
-        `CREATE INDEX IF NOT EXISTS idx_activity_events_user_account_ts ON activity_events (sync_user, account_id, event_ts DESC)`,
-        `CREATE INDEX IF NOT EXISTS idx_activity_events_user_account_type_ts ON activity_events (sync_user, account_id, event_type, event_ts DESC)`,
-        `CREATE INDEX IF NOT EXISTS idx_activity_events_source ON activity_events (sync_user, source, event_ts DESC)`,
-    ], ['id', 'sync_user', 'account_id', 'item_id', 'event_type', 'event_ts'], {
+    `, activityEventIndexes, ['id', 'sync_user', 'account_id', 'item_id', 'event_type', 'event_ts'], {
         sync_user: 'ALTER TABLE activity_events ADD COLUMN sync_user TEXT NOT NULL DEFAULT \'\'',
         account_id: 'ALTER TABLE activity_events ADD COLUMN account_id TEXT NOT NULL DEFAULT \'\'',
         item_id: 'ALTER TABLE activity_events ADD COLUMN item_id TEXT NOT NULL DEFAULT \'\'',
@@ -305,6 +324,37 @@ export async function initializeDatabase(fastify) {
         source: 'ALTER TABLE activity_events ADD COLUMN source TEXT NOT NULL DEFAULT \'stremio\'',
     }, ['id'])
 
+    // Postgres text_pattern_ops makes the account prefix LIKE ('acct-7%') indexable under
+    // any locale; SQLite's BINARY collation already uses idx_activity_events_user_account_ts.
+    if (db.type === 'postgres') {
+        try {
+            await db.run(`CREATE INDEX IF NOT EXISTS idx_activity_events_user_account_pattern ON activity_events (sync_user, account_id text_pattern_ops, event_ts DESC, id DESC)`)
+        } catch (e) {
+            fastify.log.warn({ category: 'Database' }, `activity_events account pattern index setup failed: ${e.message}`)
+        }
+        // Existing deployments created more; idx_activity_events_type, keyset and pattern stay.
+        for (const indexName of [
+            'idx_activity_events_account_ts',
+            'idx_activity_events_user_account_type_ts',
+            'idx_activity_events_source',
+            'idx_activity_events_item_id',
+            'idx_activity_events_user_only',
+        ]) {
+            await db.exec(`DROP INDEX IF EXISTS ${indexName}`)
+        }
+    }
+
+    // Maintained per-user totals for the activity status poll (exact, transactional,
+    // seeded on first read after an upgrade). Updated by server/lib/activity-counts.js.
+    await ensureTable('activity_counts', `
+      CREATE TABLE IF NOT EXISTS activity_counts (
+        sync_user TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        total BIGINT NOT NULL DEFAULT 0,
+        seeded INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (sync_user, kind)
+      );
+    `, [], ['sync_user', 'kind', 'total', 'seeded'], null, ['sync_user', 'kind'])
     await ensureTable('activity_snapshots', `
       CREATE TABLE IF NOT EXISTS activity_snapshots (
         sync_user TEXT NOT NULL,
@@ -410,6 +460,22 @@ export async function initializeDatabase(fastify) {
         updated_at: 'ALTER TABLE account_canonical_addons ADD COLUMN updated_at BIGINT',
     }, ['account_id'])
 
+    // Destination policies for every account, including hubs read live through a Stremio credential.
+    await ensureTable('account_addon_destinations', `
+      CREATE TABLE IF NOT EXISTS account_addon_destinations (
+        account_id TEXT NOT NULL,
+        sync_user TEXT NOT NULL,
+        policy TEXT,
+        updated_at BIGINT,
+        PRIMARY KEY (account_id, sync_user)
+      );
+    `, [
+        `CREATE INDEX IF NOT EXISTS idx_addon_destinations_sync_user ON account_addon_destinations (sync_user)`,
+    ], ['account_id', 'sync_user'], {
+        policy: 'ALTER TABLE account_addon_destinations ADD COLUMN policy TEXT',
+        updated_at: 'ALTER TABLE account_addon_destinations ADD COLUMN updated_at BIGINT',
+    }, ['account_id', 'sync_user'])
+
     // Hydra apps register on connect so they surface as connection cards with a last-seen time.
     // Role evidence: last_pull_at is set only by successful pull reads, last_push_at only by a
     // successful reinstall. Rows with neither stay unclassified and keep the legacy card.
@@ -423,16 +489,19 @@ export async function initializeDatabase(fastify) {
         created_at BIGINT NOT NULL,
         last_seen_at BIGINT,
         last_pull_at BIGINT,
-        last_push_at BIGINT
+        last_push_at BIGINT,
+        subscriber_id TEXT
       );
     `, [
         `CREATE INDEX IF NOT EXISTS idx_hydra_subs_account ON hydra_subscribers (account_id, sync_user)`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_hydra_subs_subscriber_id ON hydra_subscribers (account_id, sync_user, subscriber_id) WHERE subscriber_id IS NOT NULL`,
     ], ['id', 'account_id', 'sync_user', 'created_at'], {
         name: 'ALTER TABLE hydra_subscribers ADD COLUMN name TEXT',
         logo: 'ALTER TABLE hydra_subscribers ADD COLUMN logo TEXT',
         last_seen_at: 'ALTER TABLE hydra_subscribers ADD COLUMN last_seen_at BIGINT',
         last_pull_at: 'ALTER TABLE hydra_subscribers ADD COLUMN last_pull_at BIGINT',
         last_push_at: 'ALTER TABLE hydra_subscribers ADD COLUMN last_push_at BIGINT',
+        subscriber_id: 'ALTER TABLE hydra_subscribers ADD COLUMN subscriber_id TEXT',
     }, ['id'])
 
     const metadataKeysCreateDdl = db.type === 'postgres'

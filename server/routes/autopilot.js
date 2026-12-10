@@ -11,10 +11,12 @@ import { serverState } from '../state.js'
 import { trace } from '../utils/trace.js'
 import { applyOneActiveFlags } from '../autopilot/one-active.js'
 import { nextRuleVersion } from '../autopilot/v1/rule-version.js'
+import { invalidateAccountCaches } from '../autopilot/v1/cycle-cache.js'
 import { resolveRuleSkipReason } from '../autopilot/engine.js'
 import { getGlobalWebhook, setGlobalWebhook, maskWebhookUrl } from '../autopilot/global-webhook.js'
 import { autopilotDb, autopilotTripwire, autopilotOwnerBudget, ownerSaveDb, runAsOwner } from '../autopilot/write-tripwire.js'
 import { ACCOUNT_DELETED_ERROR, deleteAccountActivity, isAccountTombstoned, liftAccountTombstone, recordAccountTombstone, withAccountWriteLock } from '../lib/account-tombstones.js'
+import { invalidateAccountMetaState } from '../activity/engine.js'
 import { findNewRuleOverlap, RULE_OVERLAP_MESSAGE } from '../lib/rule-overlap.js'
 import { normalizeAddonUrl } from '../utils/addon-url.js'
 import { autopilotWorkerEnabled } from '../lib/autopilot-worker.js'
@@ -435,6 +437,9 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
         if (effectivePlatform === 'stremio' && encryptedAuthKey) {
             await upsertCredential(resolvedOwner, accountId, name, encryptedAuthKey, 'stremio', null, conn)
         }
+        // A rule write changes sibling membership, destination policy inputs and the live
+        // collection view for this account; retire its cycle-scoped reads.
+        invalidateAccountCaches(accountId)
         return { resolvedOwner, encryptedAuthKey, updatedAt: saved.updated_at }
     }
 
@@ -953,6 +958,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
                     [now, accountId, authUser]
                 )
             }
+            invalidateAccountCaches(accountId)
             return { ok: true, deactivated: result?.changes ?? 0 }
         } catch (err) {
             fastify.log.error({ category: 'Autopilot' }, `active-rules prune failed for ${maskContext(accountId)}: ${err.message}`)
@@ -1083,6 +1089,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
             const now = Date.now()
             await ownerSaveDb(authUser, conn).run(`UPDATE autopilot_rules SET is_active = 0, updated_at = ${nextRuleVersion('$1')}, edited_at = $2 WHERE id = $3 AND account_id = $4 AND owner_sync_user = $5 AND is_active <> 0`, [now, now, id, rule.account_id, authUser])
             clearRuleRuntimeState?.(id)
+            invalidateAccountCaches(rule.account_id)
             return { success: true }
         })
     })
@@ -1111,7 +1118,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
         if (!authUser) { reply.status(401); return { error: 'Unauthorized' } }
         assertWritablePrimary()
 
-        const rule = await db.get('SELECT owner_sync_user FROM autopilot_rules WHERE id = $1', [id])
+        const rule = await db.get('SELECT owner_sync_user, account_id FROM autopilot_rules WHERE id = $1', [id])
         if (rule && rule.owner_sync_user !== authUser) {
             reply.status(403);
             return { error: 'Forbidden' }
@@ -1124,6 +1131,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
         })
         retireRuleCaches?.(removed)
         clearRuleRuntimeState?.(id)
+        if (rule?.account_id) invalidateAccountCaches(rule.account_id)
         trace('autopilot', 'delete.success', { ruleId: id, timing: Date.now() - start })
         return { success: true }
     })
@@ -1154,6 +1162,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
         })
         retireRuleCaches?.(result.ruleIds)
         clearAccountRuleRuntimeState?.(accountId)
+        invalidateAccountCaches(accountId)
         fastify.log.info({ category: 'Autopilot' }, `Bulk-deleted rules for account ${maskContext(accountId)}...`)
         return { success: true, deleted: result?.changes || 0 }
     })
@@ -1222,17 +1231,20 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
             const rules = { changes: removedRuleIds.length }
             const credentials = await tx.run('DELETE FROM server_credentials WHERE account_id = $1 AND sync_user = $2', [accountId, authUser])
             const canonical = await tx.run('DELETE FROM account_canonical_addons WHERE account_id = $1 AND sync_user = $2', [accountId, authUser])
+            await tx.run('DELETE FROM account_addon_destinations WHERE account_id = $1 AND sync_user = $2', [accountId, authUser])
             await tx.run('DELETE FROM account_addon_actions WHERE account_id = $1 AND sync_user = $2', [accountId, authUser])
             await deleteAccountActivity(tx, authUser, accountId)
             await recordAccountTombstone(tx, authUser, accountId)
             return { rules: rules?.changes || 0, credentials: credentials?.changes || 0, canonical: canonical?.changes || 0 }
         }))
         retireRuleCaches?.(removedRuleIds)
+        invalidateAccountCaches(accountId)
         if (counts.rules > 0) {
             clearAccountRuleRuntimeState?.(accountId)
             const { invalidateConnectionCache } = await import('../providers/reconciler.js')
             invalidateConnectionCache(authUser)
         }
+        invalidateAccountMetaState(authUser, [accountId])
         trace('autopilot', 'server-state.delete', { accountId: maskContext(accountId), rules: counts.rules, credentials: counts.credentials, canonical: counts.canonical, timing: Date.now() - start })
         return { success: true, ...counts }
     })
@@ -1244,6 +1256,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
         if (!authUser) { reply.status(401); return { error: 'Unauthorized' } }
         assertWritablePrimary()
         const lifted = await liftAccountTombstone(authUser, accountId)
+        invalidateAccountMetaState(authUser, [accountId])
         trace('autopilot', 'server-tombstone.lift', { accountId: maskContext(accountId), lifted })
         return { success: true, lifted }
     })
@@ -1274,6 +1287,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
         if (credentials > 0) {
             const { invalidateConnectionCache } = await import('../providers/reconciler.js')
             invalidateConnectionCache(authUser)
+            invalidateAccountMetaState(authUser, [accountId])
         }
         trace('autopilot', 'stremio-credentials.delete', { accountId: maskContext(accountId), credentials, kept })
         return { success: true, credentials, kept }
@@ -1334,6 +1348,7 @@ export function registerAutopilotRoutes(fastify, autopilotEngine) {
             return { rules: rules?.changes || 0, credentials: credentials?.changes || 0 }
         }))
         retireRuleCaches?.(removedRuleIds)
+        invalidateAccountCaches(accountId)
         if (counts.rules > 0) clearAccountRuleRuntimeState?.(accountId)
         const { invalidateConnectionCache } = await import('../providers/reconciler.js')
         invalidateConnectionCache(authUser)

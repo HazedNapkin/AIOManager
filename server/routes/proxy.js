@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { AIOSTREAMS_PROXY_BODY_LIMIT, AIOSTREAMS_USER_API_THROTTLE_MS, CINEMETA_CACHE_MAX_ROWS, DATASTORE_META_BATCH_CONCURRENCY, DATASTORE_META_BATCH_ENTRY_TIMEOUT_MS, DATASTORE_META_BATCH_MAX, IMAGE_CACHE_MAX_BYTES, IMAGE_CACHE_MAX_ITEM_BYTES, IMAGE_CACHE_TTL_MS, IMAGE_PROXY_QUEUE_LIMIT, IMAGE_PROXY_THROTTLE_MS, IMAGE_PROXY_TIMEOUT_MS, STREMIO_API, VERSION, isReadOnlyReplica } from '../config.js'
 import { requireProxyAuth, verifyAuth } from '../auth.js'
 import { enqueueProxyRequest } from '../proxy-queue.js'
+import { acquireMetaUpstream, META_QUEUE_WAIT_MS } from '../lib/meta-upstream.js'
 import { isSafeUrl, isSafeUrlResolved } from '../utils/ssrf.js'
 import { guardedWebFetch, safeFetchWithRedirects } from '../utils/safe-fetch.js'
 import db from '../db.js'
@@ -13,6 +14,7 @@ import { deriveAddonName, maskContext, truncateUrl } from '../utils/log-helpers.
 import { trace, keyTag, traceEnabled, hostOf } from '../utils/trace.js'
 import { getAddonUrlKey } from '../utils/addon-url.js'
 import { invalidateCanonicalAddons, invalidateCanonicalByAuthKey } from '../hydra/canonical-cache.js'
+import { clearAllLiveReads, invalidateAccountLiveRead } from '../autopilot/v1/cycle-cache.js'
 import { PRIMARY_KEY } from '../keys.js'
 import { AVATAR_ALLOWED_TYPES, AVATAR_BUDGET_BYTES, AVATAR_CACHE_CONTROL, AVATAR_MAX_BYTES, AVATAR_SIGN_BATCH_MAX, POSTER_CACHE_CONTROL, clampImageWidth, createByteBudget, declaredTypeConflicts, detectImageType, ifNoneMatchSatisfies, keepCachedArtifact, metahubVariantUrl, signAvatarUrl, verifyAvatarSignature } from '../utils/image-variants.js'
 import { recordClientCollectionWrite } from '../lib/client-collection-writes.js'
@@ -20,62 +22,15 @@ import { recordClientCollectionWrite } from '../lib/client-collection-writes.js'
 export const briefAddons = (addons) => (Array.isArray(addons) ? addons.map(a => ({ id: a?.manifest?.id || a?.id || '?', host: a?.transportUrl ? hostOf(a.transportUrl) : '' })) : [])
 
 const SHRINK_GUARD_RATIO = 0.25
+// x-account-context values that name no single account: a write under them retires every live read.
+const ACCOUNT_AGNOSTIC_CONTEXTS = new Set(['', 'Unknown', 'Profile Swap', 'Bulk Op', 'Clear All'])
 const isSuspiciousShrink = (previousCount, nextCount) => (
     previousCount > 0 && nextCount < Math.ceil(previousCount * SHRINK_GUARD_RATIO)
 )
 export { isSuspiciousShrink }
 
 // DatastoreMeta is used both by the normal proxy route and by the batch route.
-// One process-wide permit pool keeps the two paths from multiplying upstream
-// fan-out, and a fixed per-owner cap keeps one owner from holding every permit.
-// Waiters are cancellable: a disconnected request is removed before it can
-// consume a permit.
-const META_UPSTREAM_GLOBAL = Math.max(8, DATASTORE_META_BATCH_CONCURRENCY * 2)
-const META_UPSTREAM_PER_OWNER = 8
-const META_QUEUE_WAIT_MS = 10000
-const metaUpstreamWaiters = []
-const activeMetaByOwner = new Map()
-let activeMetaUpstream = 0
-const acquireMetaUpstream = (owner, signal) => new Promise((resolve) => {
-    let settled = false
-    const waiter = () => {
-        if (settled) return
-        if (signal?.aborted) {
-            settled = true
-            signal.removeEventListener('abort', onAbort)
-            resolve(null)
-            return
-        }
-        if (activeMetaUpstream >= META_UPSTREAM_GLOBAL || (activeMetaByOwner.get(owner) || 0) >= META_UPSTREAM_PER_OWNER) {
-            metaUpstreamWaiters.push(waiter)
-            return
-        }
-        settled = true
-        signal?.removeEventListener('abort', onAbort)
-        activeMetaUpstream++
-        activeMetaByOwner.set(owner, (activeMetaByOwner.get(owner) || 0) + 1)
-        let released = false
-        resolve(() => {
-            if (released) return
-            released = true
-            activeMetaUpstream = Math.max(0, activeMetaUpstream - 1)
-            const left = (activeMetaByOwner.get(owner) || 1) - 1
-            if (left > 0) activeMetaByOwner.set(owner, left)
-            else activeMetaByOwner.delete(owner)
-            for (const next of metaUpstreamWaiters.splice(0)) next()
-        })
-    }
-    const onAbort = () => {
-        if (settled) return
-        settled = true
-        const index = metaUpstreamWaiters.indexOf(waiter)
-        if (index >= 0) metaUpstreamWaiters.splice(index, 1)
-        signal?.removeEventListener('abort', onAbort)
-        resolve(null)
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-    waiter()
-})
+// Their shared permit pool lives in lib/meta-upstream.js.
 
 const isValidMetaRows = (rows) => {
     if (!Array.isArray(rows)) return false
@@ -150,6 +105,7 @@ export function registerProxyRoutes(fastify, { checkAddonHealthInternal, seriesV
     registerCacheLayer('image', { label: 'Poster image cache', stats: () => ({ ...imageCacheStats, entries: imageCache.size, bytes: imageCacheBytes, maxBytes: IMAGE_CACHE_MAX_BYTES, inflight: imageInflight.size }) })
     registerCacheLayer('manifest', { label: 'Addon manifest cache', stats: () => ({ entries: manifestCache.size }) })
     const lastGoodAddonCollections = new Map()
+    const profileAuthAttempts = new Map()
     const MAX_TRACKED_COLLECTIONS = 2500
     const STREMIO_PROXY_CLIENT_BUDGET_MS = 30000
     const STREMIO_PROXY_MIN_ATTEMPT_MS = 2000
@@ -797,12 +753,14 @@ export function registerProxyRoutes(fastify, { checkAddonHealthInternal, seriesV
             'DatastoreMeta': 'Checking Library Changes',
             'GetUser': 'Fetching User Profile',
             'GetProfilesAddons': 'Fetching Sub-Profile Addons',
-            'SetProfileAddons': 'Updating Sub-Profile Addons'
+            'SetProfileAddons': 'Updating Sub-Profile Addons',
+            'AuthenticateProfile': 'Authenticating Sub-Profile'
         }
 
         const PREMIUM_PREFS_PATHS = {
             'GetProfilesAddons': 'premiumPrefs/getProfilesAddons',
-            'SetProfileAddons': 'premiumPrefs/setProfileAddons'
+            'SetProfileAddons': 'premiumPrefs/setProfileAddons',
+            'AuthenticateProfile': 'premiumPrefs/authenticateProfile'
         }
 
         const friendlyAction = actionMap[type] || `Operation: ${type}`
@@ -815,11 +773,12 @@ export function registerProxyRoutes(fastify, { checkAddonHealthInternal, seriesV
             'GetUser': 'user-get',
             'GetProfilesAddons': 'profile-get',
             'SetProfileAddons': 'profile-set',
+            'AuthenticateProfile': 'profile-auth',
         }
         const allowCollectionShrink = type === 'AddonCollectionSet' && payload.allowCollectionShrink === true && (accountContext === 'Profile Swap' || accountContext === 'Bulk Op' || accountContext === 'Clear All')
         delete payload.allowCollectionShrink
 
-        if (type === 'AddonCollectionGet' || type === 'AddonCollectionSet' || type === 'DatastoreGet' || type === 'DatastorePut' || type === 'DatastoreMeta' || type === 'GetUser' || type === 'GetProfilesAddons' || type === 'SetProfileAddons') {
+        if (type === 'AddonCollectionGet' || type === 'AddonCollectionSet' || type === 'DatastoreGet' || type === 'DatastorePut' || type === 'DatastoreMeta' || type === 'GetUser' || type === 'GetProfilesAddons' || type === 'SetProfileAddons' || type === 'AuthenticateProfile') {
             fastify.log.info({ category: 'Sync', fmt: 'sync.action', action: SYNC_ACTIONS[type], acct: ringAcct, platform: 'stremio' }, `[${masked}] ${friendlyAction}...`)
         } else {
             // Strict Whitelist: Block unknown methods to prevent abuse
@@ -832,6 +791,28 @@ export function registerProxyRoutes(fastify, { checkAddonHealthInternal, seriesV
         if (typeof payload.authKey !== 'string' || !payload.authKey.trim()) {
             reply.status(400)
             return { error: 'Stremio credentials not loaded' }
+        }
+
+        if (type === 'AuthenticateProfile') {
+            if (Object.keys(payload).some(key => !['authKey', 'profileId', 'pin'].includes(key)) ||
+                typeof payload.profileId !== 'string' || !payload.profileId.trim() || payload.profileId.length > 200 ||
+                typeof payload.pin !== 'string' || payload.pin.length > 128) {
+                reply.status(400)
+                return { error: 'Invalid profile authentication request' }
+            }
+            const owner = String(ringAcct || request.ip || 'unknown')
+            const now = Date.now()
+            const attempts = (profileAuthAttempts.get(owner) || []).filter(time => now - time < 60000)
+            if (attempts.length >= 10) {
+                reply.header('Retry-After', '60')
+                reply.status(429)
+                return { error: 'Profile authentication rate limit exceeded' }
+            }
+            attempts.push(now)
+            profileAuthAttempts.set(owner, attempts)
+            if (profileAuthAttempts.size > 5000) {
+                for (const [key, times] of profileAuthAttempts) if (!times.some(time => now - time < 60000)) profileAuthAttempts.delete(key)
+            }
         }
 
         // Stremio rejects addon collections when any embedded manifest is partial.
@@ -873,7 +854,7 @@ export function registerProxyRoutes(fastify, { checkAddonHealthInternal, seriesV
 
         // A full-replace write may have landed before a timeout or upstream error.
         // Its caller must read back before deciding whether to retry.
-        const MAX_RETRIES = (type === 'DatastorePut' || type === 'AddonCollectionSet') ? 0 : 2
+        const MAX_RETRIES = (type === 'DatastorePut' || type === 'AddonCollectionSet' || type === 'AuthenticateProfile') ? 0 : 2
         let lastError = null
         const requestStart = Date.now()
         let clientGone = Boolean(request.raw.aborted)
@@ -891,6 +872,10 @@ export function registerProxyRoutes(fastify, { checkAddonHealthInternal, seriesV
             invalidateCanonicalByAuthKey(payload.authKey)
             const syncUser = request.deviceAuth?.accountUuid || request.headers['x-sync-user']
             const accountId = String(accountContext).replace(/: rollback$/, '')
+            // A proxied collection write must never leave a stale live read behind: retire the
+            // named account, or every live read when the context is only a generic label.
+            if (ACCOUNT_AGNOSTIC_CONTEXTS.has(accountId)) clearAllLiveReads()
+            else invalidateAccountLiveRead(accountId)
             if (syncUser && accountId && accountId !== 'Unknown') invalidateCanonicalAddons(accountId, String(syncUser))
         }
 
@@ -968,6 +953,11 @@ export function registerProxyRoutes(fastify, { checkAddonHealthInternal, seriesV
                     await response.body?.cancel().catch(() => {})
                     return { error: 'Stremio request failed' }
                 }
+                if (type === 'AuthenticateProfile' && !response.ok) {
+                    reply.status(response.status === 429 ? 429 : response.status >= 500 ? 502 : 422)
+                    await response.body?.cancel().catch(() => {})
+                    return { error: 'Profile authentication failed' }
+                }
 
                 let data
                 try {
@@ -984,6 +974,19 @@ export function registerProxyRoutes(fastify, { checkAddonHealthInternal, seriesV
                         if (recovered) return recovered
                     }
                     throw parseError
+                }
+
+                if (type === 'AuthenticateProfile') {
+                    const result = data?.result
+                    if (data?.error) {
+                        reply.status(422)
+                        return { error: 'Stremio rejected this profile sign-in. Check the profile PIN or reconnect the main login.' }
+                    }
+                    if (!result || typeof result.authKey !== 'string' || !result.authKey || result.authKey === payload.authKey || result.user?._id !== payload.profileId) {
+                        reply.status(502)
+                        return { error: 'Invalid profile authentication response' }
+                    }
+                    return { result: { authKey: result.authKey, user: { _id: result.user._id } } }
                 }
 
                 if (type === 'AddonCollectionGet' && response.status === 403) {

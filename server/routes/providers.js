@@ -7,7 +7,7 @@ import { isSafeUrlResolved } from '../utils/ssrf.js'
 import { normalizeAddonUrl } from '../utils/addon-url.js'
 import { applyOneActiveFlags } from '../autopilot/one-active.js'
 import { isChainOutage } from '../autopilot/chain-outages.js'
-import { listStremioCredentialedAccountIds, stremioCredentialVersion } from '../lib/stremio-credentials.js'
+import { listStremioCredentialedAccountIds, listServerCredentialSummary, platformCredentialFingerprint } from '../lib/stremio-credentials.js'
 import { mapNuvioLoginError, nuvioDriverFrom } from './nuvio-route-helpers.js'
 import { ACCOUNT_DELETED_ERROR, isAccountTombstoned, withAccountWriteLock } from '../lib/account-tombstones.js'
 import { assertWritablePrimary, ownerCanWriteOrFail, AuthStateError, StateUnavailableError, ReadOnlyReplicaError } from '../admin/account-state.js'
@@ -235,21 +235,14 @@ export function registerProviderRoutes(fastify, reconciler) {
         if (!authUser) { reply.code(401); return { error: 'Unauthorized' } }
 
         const { accountId } = request.params
-        // Role evidence is exposed only while attribution is unambiguous (exactly one subscriber
-        // on the account). With two or more apps, anonymous Hydra calls cannot be attributed, so
-        // every row renders exactly as it did before role tracking: beta's register-driven
-        // last_seen freshness. The stamps themselves already skip shared accounts (routes/hydra.js).
-        // Every placeholder occurs exactly once: the SQLite adapter turns each occurrence into
-        // its own anonymous ?.
+        // Stamps are only written while one app owns the account, but they stay per-app evidence
+        // after a second app registers: hiding them on shared accounts mislabels a sender as a pull app.
         const rows = await db.query(
-            `SELECT h.name, h.logo, h.created_at, h.last_seen_at,
-                    CASE WHEN c.n = 1 THEN h.last_pull_at END AS last_pull_at,
-                    CASE WHEN c.n = 1 THEN h.last_push_at END AS last_push_at
+            `SELECT h.name, h.logo, h.created_at, h.last_seen_at, h.last_pull_at, h.last_push_at
              FROM hydra_subscribers h
-             CROSS JOIN (SELECT COUNT(*) AS n FROM hydra_subscribers WHERE account_id = $3 AND sync_user = $4) c
              WHERE h.account_id = $1 AND h.sync_user = $2
              ORDER BY h.last_seen_at DESC`,
-            [accountId, authUser, accountId, authUser]
+            [accountId, authUser]
         )
         return { subscribers: rows || [] }
     })
@@ -829,14 +822,10 @@ export function registerProviderRoutes(fastify, reconciler) {
             'SELECT COUNT(*) AS n, MAX(updated_at) AS max_ts FROM account_canonical_addons WHERE sync_user = $1',
             [authUser]
         )
-        // The response also tells the client which accounts the server can read via a
-        // server-side Stremio credential (those are excluded from client canonical pushes),
-        // so the ETag must cover credential changes too or a 304 would pin a stale set.
-        // Deliberately Stremio-scoped: Nuvio/RealStream credentials never gate canonical
-        // membership, and their access tokens are auto-refreshed server-side — including
-        // them would bust every client's cache on each token rotation for no semantic change.
-        const credVersion = await stremioCredentialVersion(authUser)
-        const etag = `canonical:${authUser}:${version?.n || 0}:${version?.max_ts || 0}:${credVersion?.n || 0}:${credVersion?.max_ts || 0}`
+        // The ETag covers credential identity, not update stamps: add/remove/re-type
+        // invalidates a 304, a routine Nuvio token rotation does not.
+        const credentialFingerprint = await platformCredentialFingerprint(authUser)
+        const etag = `canonical:${authUser}:${version?.n || 0}:${version?.max_ts || 0}:${credentialFingerprint}`
         if (request.headers['if-none-match'] === etag) {
             reply.status(304)
             reply.header('ETag', etag)
@@ -866,6 +855,12 @@ export function registerProviderRoutes(fastify, reconciler) {
             canonical[row.account_id] = { addons, updatedAt: row.updated_at || 0, ...(hash ? { hash } : {}) }
         }
         reply.header('ETag', etag)
-        return { canonical, serverStremioCredentialedAccounts: await listStremioCredentialedAccountIds(authUser) }
+        return {
+            canonical,
+            // Legacy Stremio-only field: older clients still read it.
+            serverStremioCredentialedAccounts: await listStremioCredentialedAccountIds(authUser),
+            // Per-platform readable map; clients that understand it use it first.
+            serverCredentialedPlatforms: await listServerCredentialSummary(authUser),
+        }
     })
 }

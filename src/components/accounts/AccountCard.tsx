@@ -9,7 +9,8 @@ import { usePhoneViewport } from '@/hooks/usePhoneViewport'
 import { AccountMediaPlayback, AccountWatchingNow } from './AccountMedia'
 import { useWatchingNow } from '@/hooks/useWatchingNow'
 import { useJellyfinActivity } from '@/hooks/useJellyfinActivity'
-import { accountMediaPlayback, mergeMediaItems } from '@/lib/jellyfin/activity'
+import { accountMediaPlayback, activityNowStatus, mergeMediaItems } from '@/lib/jellyfin/activity'
+import { RelativeTime } from '@/components/ui/relative-time'
 import { syncErrorPanelCopy, classifySyncError, attributeAccountError } from '@/lib/sync-error-copy'
 import { PlatformSourceChip, platformName } from '@/components/addons/PlatformSourceChip'
 import { accountPlatformSources } from '@/components/addons/platform-source'
@@ -29,7 +30,7 @@ import { Account } from '@/types/account'
 import type { ActivityItem } from '@/types/activity'
 import { AlertCircle, MoreVertical, Pencil, RefreshCw, Trash, GripVertical, ArrowUpRight, RotateCw, StickyNote, Undo2, Redo2, Bold, Italic, List, ListOrdered, Link2, Check, Trash2, Play, KeyRound, CloudOff, LogIn } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
-import { cn, maskEmailLevel, maskNameLevel, getTimeAgo } from '@/lib/utils'
+import { cn, maskEmailLevel, maskNameLevel } from '@/lib/utils'
 import { STICKY_NOTE_MAX_LENGTH } from '@/lib/constants'
 import { memo, useMemo, useRef, useEffect, useState, useCallback } from 'react'
 import { useShallow } from 'zustand/react/shallow'
@@ -74,16 +75,27 @@ export const AccountCard = memo(function AccountCard({
   }, [])
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteMounted, setNoteMounted] = useState(false)
-  const [noteValue, setNoteValue] = useState(account.note || '')
+  const [noteDraft, setNoteValue] = useState<string | null>(null)
+  const noteValue = noteDraft ?? account.note ?? ''
+  const noteIsEditing = noteDraft !== null || !account.note?.trim()
   const [noteHistory, setNoteHistory] = useState<string[]>([account.note || ''])
   const [noteHistoryIdx, setNoteHistoryIdx] = useState(0)
-  const [noteIsEditing, setNoteIsEditing] = useState(false)
   const noteTextareaRef = useRef<HTMLTextAreaElement>(null)
   const skipNoteAutoSaveRef = useRef(false)
   const noteLength = noteValue.length
   const noteLimitExceeded = noteLength > STICKY_NOTE_MAX_LENGTH
   const noteNearLimit = noteLength >= STICKY_NOTE_MAX_LENGTH - 20
   const noteCountLabel = `${noteLength} / ${STICKY_NOTE_MAX_LENGTH}`
+  // A virtualized row can unmount with the editor still open: keep the draft
+  // reachable from an unmount-only cleanup so the note is saved, never lost.
+  const noteDraftRef = useRef({ open: false, editing: false, value: '', accountId: account.id, skip: false })
+  noteDraftRef.current = { open: noteOpen, editing: noteIsEditing, value: noteValue, accountId: account.id, skip: skipNoteAutoSaveRef.current }
+  useEffect(() => () => {
+    const draft = noteDraftRef.current
+    if (draft.open && draft.editing && !draft.skip) {
+      useAccountStore.getState().updateAccountNote(draft.accountId, draft.value)
+    }
+  }, [])
 
   const pushNoteHistory = useCallback((val: string) => {
     setNoteHistory(prev => {
@@ -131,30 +143,38 @@ export const AccountCard = memo(function AccountCard({
   const handleNoteOpen = useCallback((e: React.MouseEvent) => {
     e.stopPropagation()
     preventNavRef.current = true
-    setNoteValue(account.note || '')
+    setNoteValue(null)
     setNoteHistory([account.note || ''])
     setNoteHistoryIdx(0)
-    setNoteIsEditing(!account.note?.trim())
     setNoteMounted(true)
     setNoteOpen(true)
   }, [account.note])
 
   const handleNoteClose = useCallback((open: boolean) => {
     if (!open) {
-      if (noteIsEditing && !skipNoteAutoSaveRef.current) {
-        useAccountStore.getState().updateAccountNote(account.id, noteValue)
+      if (noteDraft !== null && !skipNoteAutoSaveRef.current) {
+        useAccountStore.getState().updateAccountNote(account.id, noteDraft)
       }
       skipNoteAutoSaveRef.current = false
       preventNavRef.current = true
       setTimeout(() => { preventNavRef.current = false }, 400)
     }
     setNoteOpen(open)
-  }, [account.id, noteIsEditing, noteValue])
+  }, [account.id, noteDraft])
 
   const handleNoteSave = useCallback(() => {
-    useAccountStore.getState().updateAccountNote(account.id, noteValue)
-    if (noteValue.trim()) { setNoteIsEditing(false) } else { handleNoteClose(false) }
-  }, [account.id, noteValue, handleNoteClose])
+    if (!noteValue.trim()) {
+      handleNoteClose(false)
+      return
+    }
+    if (noteDraft !== null) {
+      void useAccountStore.getState().updateAccountNote(account.id, noteDraft).then(() => {
+        setNoteValue(current => current === noteDraft ? null : current)
+      })
+    } else {
+      handleNoteClose(false)
+    }
+  }, [account.id, noteDraft, noteValue, handleNoteClose])
 
   const handleNoteClear = useCallback(() => {
     skipNoteAutoSaveRef.current = true
@@ -587,13 +607,13 @@ export const AccountCard = memo(function AccountCard({
         <CardFooter className="mt-auto flex flex-wrap items-center gap-2 px-5 pb-5 pt-2 md:px-6 md:pb-6">
           {!account.hideLastWatched && (mediaPlayback || lastWatched) && (
             <div className="min-w-0 flex-[1_1_8.5rem]">
-              {mediaPlayback ? <AccountMediaPlayback playback={mediaPlayback} /> : watchingNow && lastWatched ? <AccountWatchingNow name={watchingNow.name} /> : lastWatched && (
+              {mediaPlayback ? <AccountMediaPlayback playback={mediaPlayback} /> : watchingNow && lastWatched ? <AccountWatchingNow name={watchingNow.name} status={activityNowStatus(watchingNow) ?? 'playing'} /> : lastWatched && (
                 <div className="flex min-h-5 min-w-0 items-center gap-1.5 text-xs">
                   <Play className="h-3.5 w-3.5 shrink-0 text-muted-foreground/65" aria-hidden="true" />
                   <Tooltip content={lastWatched.name} side="top">
                     <span className="truncate font-medium text-foreground/80">{lastWatched.name}</span>
                   </Tooltip>
-                  <time className="ml-0.5 shrink-0 text-[11px] text-muted-foreground">{getTimeAgo(new Date(lastWatched.timestamp))}</time>
+                  <RelativeTime timestamp={lastWatched.timestamp} className="ml-0.5 shrink-0 text-[11px] text-muted-foreground" />
                 </div>
               )}
             </div>
@@ -672,8 +692,8 @@ export const AccountCard = memo(function AccountCard({
                     if ((e.ctrlKey || e.metaKey) && e.key === 'y') { e.preventDefault(); noteRedo() }
                     if ((e.ctrlKey || e.metaKey) && e.key === 'b') { e.preventDefault(); noteWrapSel('**', '**') }
                     if ((e.ctrlKey || e.metaKey) && e.key === 'i') { e.preventDefault(); noteWrapSel('*', '*') }
-                    if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); handleNoteSave() }
-                    if (e.key === 'Escape') { handleNoteSave() }
+                    if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); e.stopPropagation(); handleNoteSave() }
+                    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); handleNoteSave() }
                     if (e.key === 'Enter') {
                       const textarea = e.currentTarget
                       const pos = textarea.selectionStart
@@ -722,7 +742,7 @@ export const AccountCard = memo(function AccountCard({
                   {noteLength > 0 ? `${noteCountLabel} chars` : `${noteCountLabel} · Auto-saves when closed`}
                 </span>
                 <div className="flex items-center justify-end gap-2">
-                  <Button size="sm" onClick={() => { handleNoteSave(); handleNoteClose(false) }} className="h-9 rounded-full px-4 text-xs font-semibold gap-1.5">
+                  <Button size="sm" onClick={() => handleNoteClose(false)} className="h-9 rounded-full px-4 text-xs font-semibold gap-1.5">
                     <Check className="h-3 w-3" /> Save & Close
                   </Button>
                 </div>
@@ -737,7 +757,12 @@ export const AccountCard = memo(function AccountCard({
                 {account.note ? (
                   <Button onClick={handleNoteClear} variant="ghost" size="sm" className="text-xs text-muted-foreground/70 hover:text-destructive">Clear</Button>
                 ) : <span />}
-                <Button variant="subtle" size="sm" onClick={() => { setNoteIsEditing(true); setTimeout(() => noteTextareaRef.current?.focus(), 50) }} className="h-9 rounded-full gap-1.5 px-4">
+                <Button variant="subtle" size="sm" onClick={() => {
+                    setNoteValue(noteValue)
+                    setNoteHistory([noteValue])
+                    setNoteHistoryIdx(0)
+                    setTimeout(() => noteTextareaRef.current?.focus(), 50)
+                  }} className="h-9 rounded-full gap-1.5 px-4">
                   <Pencil className="h-3 w-3" /> Edit
                 </Button>
               </div>

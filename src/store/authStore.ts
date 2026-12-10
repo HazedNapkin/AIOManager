@@ -3,6 +3,7 @@ import {
   deriveKeyAndHash,
   deriveVerifiedKey,
   generateSalt,
+  hashPassword,
   loadSalt,
   saveSalt,
   loadPasswordHash,
@@ -17,6 +18,19 @@ import { saveSessionCredentialForPassword } from '@/lib/session-credential'
 import { wipeAllData } from '@/lib/storage-reset'
 import { resetAllStores } from '@/lib/store-coordinator'
 
+interface SyncKeySource {
+  workspaceId: string
+  token: string
+}
+
+interface SyncUnlockOptions {
+  allowGenerate?: boolean
+  keepEqualKey?: boolean
+  keySource?: SyncKeySource
+}
+
+const syncKeySources = new WeakMap<CryptoKey, SyncKeySource & { salt: string; hash: string }>()
+
 interface AuthStore {
   isLocked: boolean
   encryptionKey: CryptoKey | null
@@ -25,8 +39,7 @@ interface AuthStore {
   setupMasterPassword: (password: string, saltOverride?: Uint8Array, options?: { resetSyncStore?: boolean }) => Promise<void>
   unlock: (password: string) => Promise<boolean>
   lock: () => void
-  resetMasterPassword: (password: string) => Promise<void>
-  unlockFromSync: (password: string, saltBase64?: string, options?: { allowGenerate?: boolean; keepEqualKey?: boolean }) => Promise<void>
+  unlockFromSync: (password: string, saltBase64?: string, options?: SyncUnlockOptions) => Promise<void>
 }
 
 async function rawKeyBase64(key: CryptoKey): Promise<string | null> {
@@ -167,19 +180,8 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
    * Reset master password and wipe all data
    * This is a destructive operation - all accounts and addons will be lost
    */
-  resetMasterPassword: async (password: string) => {
-    if (password.length < 8) {
-      throw new Error('Password must be at least 8 characters')
-    }
 
-    await wipeAllData()
-
-    await resetAllStores()
-
-    await get().setupMasterPassword(password)
-  },
-
-  unlockFromSync: async (password: string, saltBase64?: string, options?: { allowGenerate?: boolean; keepEqualKey?: boolean }) => {
+  unlockFromSync: async (password: string, saltBase64?: string, options?: SyncUnlockOptions) => {
     let salt: Uint8Array | null = null
 
     if (saltBase64) {
@@ -212,6 +214,16 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       if (import.meta.env.DEV) console.warn('[Auth] No salt available; generated fresh local encryption metadata for an empty account.')
     }
 
+    const current = options?.keepEqualKey && !get().isLocked ? get().encryptionKey : null
+    const source = current ? syncKeySources.get(current) : undefined
+    const saltText = btoa(String.fromCharCode(...salt))
+    const keySource = options?.keySource
+    if (current && source && keySource && source.workspaceId === keySource.workspaceId
+      && source.token === keySource.token && source.salt === saltText && source.hash === loadPasswordHash()) {
+      // Never trust the cached source alone: re-verify the supplied password.
+      if (await hashPassword(password, salt) === source.hash) return
+    }
+
     const { key, hash } = await deriveKeyAndHash(password, salt)
 
     // Save password hash locally to satisfy isPasswordSetup()
@@ -221,15 +233,14 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     }
 
     // A same-session refresh that derives identical key bytes keeps the installed key object, which readers treat as the unlock epoch.
-    const current = options?.keepEqualKey ? get().encryptionKey : null
-    const installed = current && await rawKeyBase64(current) === hash && get().encryptionKey === current ? current : key
+    const previous = options?.keepEqualKey ? get().encryptionKey : null
+    const installed = previous && await rawKeyBase64(previous) === hash && get().encryptionKey === previous ? previous : key
 
     await saveSessionKey(installed)
 
-    set({
-      encryptionKey: installed !== key && get().encryptionKey !== installed ? key : installed,
-      isLocked: false,
-    })
+    const published = installed !== key && get().encryptionKey !== installed ? key : installed
+    if (keySource) syncKeySources.set(published, { ...keySource, salt: saltText, hash })
+    set({ encryptionKey: published, isLocked: false })
   },
 
 }))

@@ -3,6 +3,7 @@ import { Account } from '@/types/account'
 import type { HistoryEntry } from '@/hooks/useWatchHistory'
 import { getAccountEmail } from '@/store/accountStore'
 import { sanitizePosterUrl } from '@/lib/utils'
+import { isActuallyWatchedRow } from '@/lib/stremio-rows'
 import { fetchCinemetaSlim } from './cinemeta-cache.ts'
 import { nuvioSourceTime } from './nuvio-time.ts'
 import {
@@ -110,24 +111,12 @@ export {
     fetchCinemetaDetail,
     getCachedCinemetaName,
     type CinemetaCastMember,
-    type CinemetaCrewMember,
-    type CinemetaDirectorMember,
     type CinemetaMeta,
-    type CinemetaRelatedItem,
     type CinemetaReview,
-    type CinemetaVideo,
 } from './cinemeta-cache.ts'
 
 export function isActuallyWatched(item: LibraryItem): boolean {
-    const s = item.state || {}
-    if ((s.timesWatched ?? 0) > 0) return true
-    // Stremio's watched flag is a positive watch marker on its own (marked-watched movies,
-    // imported saved state); it must admit the row even when nothing else is accounted.
-    if ((s.flaggedWatched ?? 0) > 0) return true
-    if (s.video_id && s.video_id.trim() !== '') return true
-    if ((s.timeOffset ?? 0) > 0) return true
-    if ((s.timeWatched ?? 0) > 0 || (s.overallTimeWatched ?? 0) > 0) return true
-    return false
+    return isActuallyWatchedRow(item)
 }
 
 export function getUniqueItemId(item: LibraryItem): string {
@@ -308,6 +297,7 @@ export function transformLibraryItemToActivityItem(
         season,
         episode,
         overallTimeWatched,
+        timeWatched: item.state?.timeWatched,
         source: 'stremio',
         ...(options?.connectionId ? { sourceConnectionId: options.connectionId } : {}),
     }
@@ -373,11 +363,6 @@ function nuvioUniqueId(contentId: string, season?: number | null, episode?: numb
 function stripNuvioEpisodeTag(title: string, episode?: number | null): string {
     if (episode == null) return title
     return title.replace(/[\s-]*s\d{1,3}\s*e\d{1,3}\s*$/i, '').trim()
-}
-
-export function nuvioProgressKey(contentId: string, season?: number | null, episode?: number | null): string {
-    if (episode != null) return `${contentId}_s${season ?? 1}e${episode}`
-    return contentId
 }
 
 function accountActivityMeta(account: Account, accounts: Account[]) {
@@ -527,7 +512,7 @@ export function historyEntryToActivityItem(entry: HistoryEntry): ActivityItem {
         timestamp: entry.timestamp,
         firstWatched: entry.firstWatched,
         duration: entry.duration,
-        watched: entry.isFromEventLog ? entry.watched : (entry.liveWatched ?? entry.watched),
+        watched: entry.isFromEventLog || (entry.marked && !entry.mediaSources?.length) ? entry.watched : (entry.liveWatched ?? entry.watched),
         // The live overlay is the CURRENT state of this exact play identity (attached only
         // to the newest event of the identity while the library still holds the row), so
         // its progress is the display state; the event's own measure stays historical
@@ -540,6 +525,7 @@ export function historyEntryToActivityItem(entry: HistoryEntry): ActivityItem {
         // present only when the overlay supplied one, so a near-zero reset never falls
         // back to historical event credit in the badge.
         liveResume: entry.liveWatched,
+        pointerInWatchedList: entry.pointerInWatchedList,
         timesWatched: entry.timesWatched,
         flaggedWatched: entry.flaggedWatched,
         isInProgress: entry.isInProgress,
@@ -550,6 +536,7 @@ export function historyEntryToActivityItem(entry: HistoryEntry): ActivityItem {
         sourceConnectionId: entry.sourceConnectionId,
         backfill: entry.backfill,
         importedSavedState: entry.importedSavedState,
+        marked: entry.marked,
         timeApproximate: entry.timeApproximate,
         savedEpisodes: entry.savedEpisodes,
         genres: entry.genres,

@@ -22,6 +22,7 @@ import {
     GRID_BREAKPOINT_COLUMNS,
     resolveFocusTarget,
     SAVED_GROUP_DATE,
+    sortFeedItems,
 } from './feed-rows'
 import { usePhoneViewport } from '@/hooks/usePhoneViewport'
 import { usePullToRefresh } from '@/hooks/usePullToRefresh'
@@ -44,6 +45,8 @@ interface ActivityFeedProps {
     allHistory?: ActivityItem[]
     /** Raw watch rows (no backfill) the header hours are computed over, same as Metrics. */
     hoursSource?: ActivityItem[]
+    /** Measured series time in scope for the header without a dated timeline row. */
+    undatedHoursRows?: ReadonlyArray<ActivityItem>
     /** Minutes folded out of the event log, added only when the whole feed is in view. */
     rollupMinutes?: number
     currentActivity?: ActivityItem[]
@@ -76,6 +79,7 @@ export const ActivityFeed = memo(function ActivityFeed({
     history,
     allHistory = history,
     hoursSource = allHistory,
+    undatedHoursRows,
     rollupMinutes = 0,
     currentActivity,
     viewMode = 'grid',
@@ -156,23 +160,28 @@ export const ActivityFeed = memo(function ActivityFeed({
         [history, importedSummaries],
     )
 
-    const filteredHistory = useMemo(() => {
-        let filtered = combinedHistory
-
-        if (activeTab === 'movies') filtered = filtered.filter(h => h.type === 'movie')
-        else if (activeTab === 'series') filtered = filtered.filter(h => h.type === 'series' || h.type === 'anime' || h.type === 'episode')
-        else if (activeTab === 'now') {
-            filtered = filtered.filter(h => nowStatuses.has(h.id))
+    // One sorted master, then one bucket per tab in a single pass: filtering a
+    // sorted array preserves order, so a tab switch never re-sorts.
+    const sortedHistory = useMemo(() => sortFeedItems(combinedHistory, nowStatuses), [combinedHistory, nowStatuses])
+    const tabBuckets = useMemo(() => {
+        const movies: ActivityItem[] = []
+        const series: ActivityItem[] = []
+        const now: ActivityItem[] = []
+        for (const item of sortedHistory) {
+            if (item.type === 'movie') movies.push(item)
+            if (item.type === 'series' || item.type === 'anime' || item.type === 'episode') series.push(item)
+            if (nowStatuses.has(item.id)) now.push(item)
         }
+        return { all: sortedHistory, now, movies, series }
+    }, [sortedHistory, nowStatuses])
 
-        return filtered
-    }, [combinedHistory, activeTab, nowStatuses])
+    const filteredHistory = tabBuckets[activeTab as keyof typeof tabBuckets] ?? sortedHistory
 
     // Long-history windowing model: exactly `visibleCount` items revealed (cut at
     // item boundaries, never whole date groups), decomposed into rows the
     // virtualizer can window when the feed grows long.
     const feedModel = useMemo(
-        () => buildFeedRows(filteredHistory, visibleCount, { viewMode, columns, nowStatuses }),
+        () => buildFeedRows(filteredHistory, visibleCount, { viewMode, columns, nowStatuses, presorted: true }),
         [filteredHistory, visibleCount, viewMode, columns, nowStatuses],
     )
     const hasMore = feedModel.visibleItemCount < filteredHistory.length
@@ -203,13 +212,17 @@ export const ActivityFeed = memo(function ActivityFeed({
         }
     }
     const visibleIds = visibleIdsRef.current.ids
+    const visibleHoursIds = useMemo(() => {
+        if (!undatedHoursRows?.length || (activeTab !== 'all' && activeTab !== 'series')) return visibleIds
+        return new Set([...visibleIds, ...undatedHoursRows.map(item => item.id)])
+    }, [visibleIds, undatedHoursRows, activeTab])
     // Today/Yesterday sums depend on the local calendar day and zone. The
     // visible-id Set stays identity-stable across overlay commits, so the day
     // token is what re-runs this memo at midnight and on a zone change; it is
     // derived from the existing 30s clock tick.
     const headerDayToken = localDayToken(now)
     const headerHours = useMemo(() => {
-        const { totalMs, todayMs, yesterdayMs } = activityHeaderHoursCached(hoursSource, runtimeIndex, canonicalConnections, Date.now(), hoursScope, visibleIds)
+        const { totalMs, todayMs, yesterdayMs } = activityHeaderHoursCached(hoursSource, runtimeIndex, canonicalConnections, Date.now(), hoursScope, visibleHoursIds)
         return {
             total: msToHours(totalMs + (activeTab === 'all' ? rollupMinutes * 60000 : 0)),
             today: Math.round(todayMs / 360000) / 10,
@@ -218,7 +231,7 @@ export const ActivityFeed = memo(function ActivityFeed({
         // headerDayToken is an invalidation token: the sums depend on the local
         // calendar day and zone, not on any value read above.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [visibleIds, hoursSource, runtimeIndex, canonicalConnections, hoursScope, activeTab, rollupMinutes, headerDayToken])
+    }, [visibleHoursIds, hoursSource, runtimeIndex, canonicalConnections, hoursScope, activeTab, rollupMinutes, headerDayToken])
     const filteredWatchHours = headerHours.total
     const todayHours = headerHours.today
     const todayTrend = headerHours.trend

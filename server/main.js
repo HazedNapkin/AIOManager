@@ -15,6 +15,7 @@ import { initializeEncryptionKeys } from './keys.js'
 import { proxyQueue, serverState } from './state.js'
 import { initializeDatabase } from './database/setup.js'
 import { registerSyncRoutes } from './routes/sync.js'
+import { createSyncWatchSections } from './lib/sync-watch-sections.js'
 import { registerProxyRoutes } from './routes/proxy.js'
 import { registerAutopilotRoutes } from './routes/autopilot.js'
 import { createAutopilotEngine } from './autopilot/engine.js'
@@ -126,7 +127,7 @@ fastify.addHook('onSend', async (request, reply) => {
     reply.header('X-Frame-Options', 'DENY')
     reply.header('Referrer-Policy', 'strict-origin-when-cross-origin')
     reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
-    reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'sha256-VN34VPJNWWUVbM4xY2D3keH3SKndwOBBSBXDjlfA5nU=' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https: http:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; font-src 'self' https://fonts.gstatic.com; frame-src 'self' https://www.youtube.com https://youtube.com; frame-ancestors 'none'; base-uri 'self'; form-action 'none'")
+    reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'sha256-VN34VPJNWWUVbM4xY2D3keH3SKndwOBBSBXDjlfA5nU=' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https: http:; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; font-src 'self' https://fonts.gstatic.com; frame-src 'self' https://www.youtube.com https://youtube.com; frame-ancestors 'none'; base-uri 'self'; form-action 'none'")
     if (request.protocol === 'https') {
         reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
     }
@@ -318,7 +319,10 @@ fastify.post('/api/debug/trace', { bodyLimit: 1024 * 1024, config: { rateLimit: 
     return null
 })
 
-registerSyncRoutes(fastify, { autopilotEngine: () => autopilotEngine })
+// Always available: reads must resolve stored watch sections even when
+// HILLCLIMB_WATCH_SECTIONS disables creating new ones.
+const watchSections = await createSyncWatchSections(db)
+registerSyncRoutes(fastify, { autopilotEngine: () => autopilotEngine, watchSections })
 registerAccountNoticeRoutes(fastify)
 
 const reconciler = createReconciler(fastify)

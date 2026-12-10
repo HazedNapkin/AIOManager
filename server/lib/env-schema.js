@@ -251,6 +251,10 @@ export const FIELDS = {
         'First breaker backoff window in ms for an account whose library fetch keeps failing. 0 disables the breaker.'),
     ACTIVITY_BREAKER_MAX_MS: int(3600000, { min: 0, clampBelowMin: true },
         'Ceiling in ms for the exponential breaker backoff (doubles per additional consecutive failure).'),
+    ACTIVITY_META_PRECHECK: bool(true,
+        'Ask for the compact DatastoreMeta fingerprint before a full library pull and skip the pull when it matches. Any doubt falls back to the full pull.'),
+    ACTIVITY_META_FULL_PULL_INTERVAL_MS: int(600000, { min: 60000, clampBelowMin: true },
+        'Backstop in ms: force a full library pull at least this often even when the DatastoreMeta fingerprint matches, so a library change that keeps an old mtime is still caught.'),
 
     // --- Autopilot engine ---
     AUTOPILOT_SCAN_CHUNK_SIZE: int(500, { min: 100, clampBelowMin: true },
@@ -275,6 +279,10 @@ export const FIELDS = {
         'Byte budget for caching rules stable columns (addon_list/priority_chain) in memory so the worker stops re-reading them every cycle, a big win on remote databases (e.g. Supabase). Default: 256 MB. 0 disables.'),
     AUTOPILOT_RULE_CACHE_TTL_MS: int(86400000, { min: 60000, clampBelowMin: true },
         'Safety-net TTL in ms for the rule cache. Invalidation is event-driven (writes bump updated_at); this only caps how long an idle entry stays in memory. Default: 24 hours.'),
+    AUTOPILOT_SHARED_MANIFEST_CACHE: bool(true,
+        'Coalesce manifest fetches across accounts by URL within one Autopilot cycle. A manifest URL already identifies a personal config because its token rides the URL, so one download can serve every account that uses it. Default: true. If you run an addon that personalizes its manifest on the x-stremio-account header, set this to false or add that host to AUTOPILOT_SHARED_MANIFEST_DENYLIST.'),
+    AUTOPILOT_SHARED_MANIFEST_DENYLIST: optionalString(
+        'Comma-separated hostnames whose manifests stay account-scoped even when AUTOPILOT_SHARED_MANIFEST_CACHE is on. Use it for an addon host that personalizes its manifest on the x-stremio-account header. Entries may be bare hosts, host:port, bracketed IPv6 or full URLs; they are normalized to a hostname.'),
     AUTOPILOT_WRITE_TRIPWIRE: bool(true,
         'Last-resort Autopilot write tripwire. Counts every engine-driven write (cycles, failover commits, stats, history) to autopilot_rules, autopilot_rule_stats and failover_history over a rolling 60 minutes. User rule saves and the echo they trigger never count here; they use the per-owner budget below. Above the limits below Autopilot enters safe mode: no DB writes, Stremio/Nuvio pushes, swaps or webhooks, so every user keeps their current addons. Safe mode is in memory only and lasts until the process restarts (fix the cause, then restart). /api/health shows autopilot.safeMode while it holds. false disables the tripwire and the per-owner budget.'),
     AUTOPILOT_WRITE_TRIPWIRE_PER_HOUR: int(0, { min: 0 },
@@ -287,6 +295,22 @@ export const FIELDS = {
         'Per-owner rolling-hour cap on addon_list bytes written by that owner\'s rule saves and their echo. Default 32 MB, about 500 rewrites of a typical 66 KB encrypted collection. Exceeding it returns the same per-owner 429.'),
     AUTOPILOT_TRIPWIRE_WEBHOOK_URL: optionalString(
         'Optional hoster alert: when the write tripwire trips, one short JSON message (Discord content / Slack text compatible, no user data) is POSTed here through the SSRF-guarded fetch. Sent once per process.'),
+
+    // --- Sync delivery ---
+    HILLCLIMB_WATCH_SECTIONS: bool(true,
+        'Store the watch history as a separate content-addressed section so a note edit does not resend it. Set to 0 to stop creating new sections; existing sections are still read and served.'),
+    HILLCLIMB_RETAINED_WATCH: bool(true,
+        'Reuse the stored watch section when a push carries a primary-only edit, instead of resending the watch history. Set to 0 to always send the full watch blob.'),
+    HILLCLIMB_PRIMARY_PUBLISH: bool(true,
+        'Serve the primary-checkpoint route and return checkpoint dependencies, so a note edit can publish without a full push. Set to 0 to disable it.'),
+    HILLCLIMB_DIRECT_NOTE: bool(true,
+        'Deliver an encrypted account-note notice over the changed long-poll for instant note apply. Set to 0 to deliver only the change signal.'),
+    HILLCLIMB_RETAINED_REPLY: bool(true,
+        'Let a pull that already holds the watch blob ask the server to omit it (x-sync-known-watch). Set to 0 to always return the watch blob.'),
+    HILLCLIMB_AUTO_SYNC: bool(true,
+        'Serve the /api/sync/:id/changed long-poll used for automatic changed-wait delivery. Set to 0 to disable the route.'),
+    HILLCLIMB_CHANGE_MAX_WAITERS: int(512, { min: 1 },
+        'Maximum concurrent changed long-poll waiters per process. At the cap the route answers 204 with Retry-After so clients back off instead of retrying. Each workspace holds at most 8.'),
 
     // --- Internal / debug ---
     SQLITE_DB_PATH: optionalString(
@@ -304,8 +328,9 @@ export const ENV_GROUPS = [
     { title: 'DASHBOARD ADVANCED (OPTIONAL)', note: 'Leave these empty unless you need them. The defaults work behind Traefik, nginx or Caddy and on your home network.', vars: ['ADMIN_ALLOW_IPS', 'ADMIN_ALLOW_HTTP_LAN', 'TRUST_PROXY_HOPS', 'TRUSTED_PROXY_CIDRS', 'TRUST_PRIVATE_NETWORKS', 'ADMIN_SECRET_HASH', 'ADMIN_USERNAME', 'ADMIN_SETUP'] },
     { title: 'LOGGING', vars: ['LOG_LEVEL', 'LOG_PRETTY_PRINT'] },
     { title: 'PROXY & IMAGE CACHING', vars: ['PROXY_CONCURRENCY_LIMIT', 'AIOSTREAMS_USER_API_THROTTLE_MS', 'IMAGE_PROXY_TIMEOUT_MS', 'IMAGE_PROXY_QUEUE_LIMIT', 'IMAGE_PROXY_THROTTLE_MS', 'IMAGE_CACHE_TTL_MS', 'IMAGE_CACHE_MAX_BYTES', 'IMAGE_CACHE_MAX_ITEM_BYTES', 'CINEMETA_CACHE_MAX_ROWS', 'DATASTORE_META_BATCH_MAX', 'DATASTORE_META_BATCH_CONCURRENCY', 'DATASTORE_META_BATCH_ENTRY_TIMEOUT_MS'] },
-    { title: 'ACTIVITY ENGINE (OPT-IN)', note: 'Safe defaults shown. Only relevant when you explicitly opt into server-side activity capture via ACTIVITY_ENGINE_ENABLED. Events are kept permanently so Activity can behave like Replay.', vars: ['ACTIVITY_ENGINE_ENABLED', 'ACTIVITY_SCAN_INTERVAL_MS', 'ACTIVITY_SCAN_JITTER_MS', 'ACTIVITY_INITIAL_DELAY_MS', 'ACTIVITY_CYCLE_BUDGET_MS', 'ACTIVITY_MAX_ACCOUNTS_PER_CYCLE', 'ACTIVITY_MAX_EVENTS_PER_CYCLE', 'ACTIVITY_MAX_SNAPSHOT_WRITES_PER_CYCLE', 'ACTIVITY_BATCH_SIZE', 'ACTIVITY_FETCH_TIMEOUT_MS', 'ACTIVITY_HASH_CACHE_TTL_MS', 'ACTIVITY_HASH_CACHE_MAX', 'ACTIVITY_SCAN_CONCURRENCY', 'ACTIVITY_BREAKER_THRESHOLD', 'ACTIVITY_BREAKER_BASE_MS', 'ACTIVITY_BREAKER_MAX_MS'] },
-    { title: 'AUTOPILOT ENGINE', vars: ['AUTOPILOT_SCAN_CHUNK_SIZE', 'AUTOPILOT_MAX_RULES_PER_CYCLE', 'AUTOPILOT_CYCLE_BUDGET_MS', 'AUTOPILOT_HEALTH_CACHE_TTL_MS', 'AUTOPILOT_MANIFEST_PROBES_PER_HOST', 'AUTOPILOT_HEALTH_TARGETS_MAX', 'AUTOPILOT_RULE_CONCURRENCY', 'AUTOPILOT_RULE_RECHECK_MS', 'AUTOPILOT_RULE_CACHE_MAX_BYTES', 'AUTOPILOT_RULE_CACHE_TTL_MS', 'AUTOPILOT_WRITE_TRIPWIRE', 'AUTOPILOT_WRITE_TRIPWIRE_PER_HOUR', 'AUTOPILOT_WRITE_TRIPWIRE_BYTES_PER_HOUR', 'AUTOPILOT_OWNER_WRITES_PER_HOUR', 'AUTOPILOT_OWNER_ADDON_LIST_BYTES_PER_HOUR', 'AUTOPILOT_TRIPWIRE_WEBHOOK_URL'] },
+    { title: 'ACTIVITY ENGINE (OPT-IN)', note: 'Safe defaults shown. Only relevant when you explicitly opt into server-side activity capture via ACTIVITY_ENGINE_ENABLED. Events are kept permanently so Activity can behave like Replay.', vars: ['ACTIVITY_ENGINE_ENABLED', 'ACTIVITY_SCAN_INTERVAL_MS', 'ACTIVITY_SCAN_JITTER_MS', 'ACTIVITY_INITIAL_DELAY_MS', 'ACTIVITY_CYCLE_BUDGET_MS', 'ACTIVITY_MAX_ACCOUNTS_PER_CYCLE', 'ACTIVITY_MAX_EVENTS_PER_CYCLE', 'ACTIVITY_MAX_SNAPSHOT_WRITES_PER_CYCLE', 'ACTIVITY_BATCH_SIZE', 'ACTIVITY_FETCH_TIMEOUT_MS', 'ACTIVITY_HASH_CACHE_TTL_MS', 'ACTIVITY_HASH_CACHE_MAX', 'ACTIVITY_SCAN_CONCURRENCY', 'ACTIVITY_BREAKER_THRESHOLD', 'ACTIVITY_BREAKER_BASE_MS', 'ACTIVITY_BREAKER_MAX_MS', 'ACTIVITY_META_PRECHECK', 'ACTIVITY_META_FULL_PULL_INTERVAL_MS'] },
+    { title: 'AUTOPILOT ENGINE', vars: ['AUTOPILOT_SCAN_CHUNK_SIZE', 'AUTOPILOT_MAX_RULES_PER_CYCLE', 'AUTOPILOT_CYCLE_BUDGET_MS', 'AUTOPILOT_HEALTH_CACHE_TTL_MS', 'AUTOPILOT_MANIFEST_PROBES_PER_HOST', 'AUTOPILOT_HEALTH_TARGETS_MAX', 'AUTOPILOT_RULE_CONCURRENCY', 'AUTOPILOT_RULE_RECHECK_MS', 'AUTOPILOT_RULE_CACHE_MAX_BYTES', 'AUTOPILOT_RULE_CACHE_TTL_MS', 'AUTOPILOT_SHARED_MANIFEST_CACHE', 'AUTOPILOT_SHARED_MANIFEST_DENYLIST', 'AUTOPILOT_WORKER', 'AUTOPILOT_WRITE_TRIPWIRE', 'AUTOPILOT_WRITE_TRIPWIRE_PER_HOUR', 'AUTOPILOT_WRITE_TRIPWIRE_BYTES_PER_HOUR', 'AUTOPILOT_OWNER_WRITES_PER_HOUR', 'AUTOPILOT_OWNER_ADDON_LIST_BYTES_PER_HOUR', 'AUTOPILOT_TRIPWIRE_WEBHOOK_URL'] },
+    { title: 'SYNC DELIVERY', note: 'Server side of the automatic sync delivery. Client builds mirror these with VITE_ prefixed names.', vars: ['HILLCLIMB_WATCH_SECTIONS', 'HILLCLIMB_RETAINED_WATCH', 'HILLCLIMB_PRIMARY_PUBLISH', 'HILLCLIMB_DIRECT_NOTE', 'HILLCLIMB_RETAINED_REPLY', 'HILLCLIMB_AUTO_SYNC', 'HILLCLIMB_CHANGE_MAX_WAITERS'] },
     { title: 'INTERNAL / DEBUG', note: 'Do not set these manually.', vars: ['SQLITE_DB_PATH', 'AIOMAN_TRACE'] },
 ]
 

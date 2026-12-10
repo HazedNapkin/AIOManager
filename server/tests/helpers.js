@@ -75,6 +75,13 @@ CREATE TABLE IF NOT EXISTS kv_store_history (
 );
 CREATE INDEX IF NOT EXISTS idx_kv_store_history_key ON kv_store_history (key, archived_at DESC);
 
+CREATE TABLE IF NOT EXISTS sync_checkpoint_watch_sections (
+  workspace TEXT NOT NULL REFERENCES kv_store(key) ON DELETE CASCADE,
+  revision TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (workspace, revision)
+);
+
 CREATE TABLE IF NOT EXISTS autopilot_rules (
   id TEXT PRIMARY KEY,
   account_id TEXT,
@@ -159,6 +166,14 @@ CREATE TABLE IF NOT EXISTS activity_events (
 CREATE INDEX IF NOT EXISTS idx_activity_events_user_ts ON activity_events (sync_user, event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_activity_events_account_ts ON activity_events (account_id, event_ts DESC);
 
+CREATE TABLE IF NOT EXISTS activity_counts (
+  sync_user TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  total BIGINT NOT NULL DEFAULT 0,
+  seeded INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (sync_user, kind)
+);
+
 CREATE TABLE IF NOT EXISTS activity_snapshots (
   sync_user TEXT NOT NULL DEFAULT '',
   account_id TEXT NOT NULL DEFAULT '',
@@ -228,6 +243,13 @@ CREATE TABLE IF NOT EXISTS account_canonical_addons (
   addon_list TEXT,
   updated_at BIGINT
 );
+CREATE TABLE IF NOT EXISTS account_addon_destinations (
+  account_id TEXT NOT NULL,
+  sync_user TEXT NOT NULL,
+  policy TEXT,
+  updated_at BIGINT,
+  PRIMARY KEY (account_id, sync_user)
+);
 CREATE TABLE IF NOT EXISTS hydra_subscribers (
   id TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
@@ -237,8 +259,11 @@ CREATE TABLE IF NOT EXISTS hydra_subscribers (
   created_at BIGINT NOT NULL,
   last_seen_at BIGINT,
   last_pull_at BIGINT,
-  last_push_at BIGINT
+  last_push_at BIGINT,
+  subscriber_id TEXT
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hydra_subs_subscriber_id ON hydra_subscribers (account_id, sync_user, subscriber_id) WHERE subscriber_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS hydra_push_senders (
   id TEXT PRIMARY KEY,
@@ -281,6 +306,28 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 CREATE INDEX IF NOT EXISTS idx_commands_user_updated ON commands (sync_user, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_commands_status ON commands (status);
+
+CREATE TABLE IF NOT EXISTS stremio_catalog (user_id TEXT);
+CREATE TABLE IF NOT EXISTS catalog_configs (sync_user TEXT);
+CREATE TABLE IF NOT EXISTS watchlist_items (sync_user TEXT);
+CREATE TABLE IF NOT EXISTS recommendation_cache (sync_user TEXT);
+CREATE TABLE IF NOT EXISTS discovery_prefs (sync_user TEXT);
+CREATE TABLE IF NOT EXISTS metadata_keys (
+  id INTEGER PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  encrypted_key TEXT NOT NULL,
+  key_format TEXT DEFAULT 'unknown',
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  UNIQUE(user_id, provider)
+);
+CREATE TABLE IF NOT EXISTS metadata_cache (
+  key TEXT PRIMARY KEY,
+  response TEXT NOT NULL,
+  expires_at BIGINT NOT NULL,
+  created_at BIGINT NOT NULL
+);
 `
 
 export async function setupTestEnv() {

@@ -32,21 +32,61 @@ export async function runFullRuleUpdate(conn, [activeUrlToSave, addonListToSave,
     `, [activeUrlToSave, addonListToSave, now, ruleId, readVersion ?? 0])
 }
 
-export function createCommit({ nowMs, setRuleRuntimeState, getRuleRuntimeState, clearRuleRuntimeState, onTransitionError, RULE_HEARTBEAT_MS }) {
+// One statement per chunk instead of one per rule; the per-row optimistic guard and
+// version bump still decide each row, exactly like the old zero-changes result.
+export async function runFullRuleUpdateBatch(conn, updates) {
+    if (!updates || updates.length === 0) return []
+    // The tripwire's guarded transaction connection exposes only query/get/run, so the
+    // engine's database type (not the connection's) selects the dialect.
+    const postgres = db.type === 'postgres'
+    const rows = []
+    const params = []
+    updates.forEach((update, i) => {
+        const [activeUrl, addonList, now, ruleId, readVersion] = update.ruleParams
+        const b = i * 5
+        rows.push(postgres
+            ? `($${b + 1}::text, $${b + 2}::text, $${b + 3}::bigint, $${b + 4}::text, $${b + 5}::bigint)`
+            : `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5})`)
+        params.push(activeUrl ?? null, addonList ?? null, now, ruleId, readVersion ?? 0)
+    })
+    const bump = postgres
+        ? 'GREATEST(COALESCE(r.updated_at, 0) + 1, v.now)'
+        : 'MAX(COALESCE(r.updated_at, 0) + 1, v.now)'
+    return conn.query(`
+        WITH v(active_url, addon_list, now, id, read_version) AS (VALUES ${rows.join(',')})
+        UPDATE autopilot_rules AS r
+        SET active_url = COALESCE(v.active_url, r.active_url),
+            addon_list = COALESCE(v.addon_list, r.addon_list),
+            updated_at = ${bump}
+        FROM v
+        WHERE r.id = v.id AND COALESCE(r.updated_at, 0) = v.read_version
+        RETURNING ${postgres ? 'r.id' : 'id'}
+    `, params)
+}
+
+export function createCommit({ nowMs, setRuleRuntimeState, getRuleRuntimeState, onTransitionError, RULE_HEARTBEAT_MS }) {
     // Publishes the runtime state and returns the pending write (or null when nothing is due).
     const planCommit = ({ rule, stabilization, needsSync, syncSucceeded, hasChanged, decryptedActiveUrl, targetActiveUrl, reconciledList, updatedAddonList, storedAddonListKey, shouldUpdateNotificationTime }) => {
         const stabilizationJson = JSON.stringify(stabilization)
+        const previous = getRuleRuntimeState(rule.id)
         const now = nowMs()
         // Counters live per target in memory; the stored snapshot is written only with a decision.
         const needsStatsUpdate = hasChanged && syncSucceeded
         const needsColdUpdate = needsSync && syncSucceeded
         const lastNotificationToSave = shouldUpdateNotificationTime ? now : (rule.last_notification || 0)
 
+        // Re-encrypt the TOAST stabilization blob only when the value is known to be
+        // persisted; a planned but uncommitted value must never suppress the retry.
+        const stabilizationToSave = previous && JSON.stringify(previous.persistedStabilization) === stabilizationJson
+            ? null
+            : encrypt(stabilizationJson, PRIMARY_KEY)
+
         setRuleRuntimeState(rule.id, {
             accountId: rule.account_id,
             lastCheck: now,
             lastNotification: lastNotificationToSave,
             stabilization,
+            persistedStabilization: previous?.persistedStabilization,
             activeUrl: needsSync && !syncSucceeded ? decryptedActiveUrl : targetActiveUrl,
         })
 
@@ -54,8 +94,6 @@ export function createCommit({ nowMs, setRuleRuntimeState, getRuleRuntimeState, 
             const steadyHeartbeatDue = rule.last_check == null || now - rule.last_check >= RULE_HEARTBEAT_MS
             if (!steadyHeartbeatDue) return null
         }
-
-        const stabilizationToSave = encrypt(stabilizationJson, PRIMARY_KEY)
 
         if (needsColdUpdate) {
             const activeUrlToSave = (hasChanged || !decryptedActiveUrl) ? encrypt(targetActiveUrl, PRIMARY_KEY) : null
@@ -66,8 +104,14 @@ export function createCommit({ nowMs, setRuleRuntimeState, getRuleRuntimeState, 
 
             return {
                 type: 'full',
+                // Neither active url nor addon list changed: skip the pointless rule-row
+                // rewrite (new tuple, index entries, WAL); the stats row carries the heartbeat.
+                ruleNoop: activeUrlToSave == null && addonListToSave == null,
+                accountId: rule.account_id,
                 ruleParams: [activeUrlToSave, addonListToSave, now, rule.id, rule.updated_at],
-                statsParams: [rule.id, stabilizationToSave, now, lastNotificationToSave, now]
+                statsParams: [rule.id, stabilizationToSave, now, lastNotificationToSave, now],
+                // Only a value actually written by the stats upsert may count as persisted.
+                stabilizationToPersist: stabilizationToSave ? stabilization : null
             }
         } else {
             // Heartbeats pass null so the upsert keeps the stored encrypted blob instead of rewriting it
@@ -78,18 +122,29 @@ export function createCommit({ nowMs, setRuleRuntimeState, getRuleRuntimeState, 
         }
     }
 
+    const RULE_UPDATE_CHUNK_SIZE = 100
     const flushUpdates = async (dirtyUpdates) => {
         if (dirtyUpdates.length === 0) return
         const fullUpdates = dirtyUpdates.filter(u => u.type === 'full')
         const heartbeatUpdates = dirtyUpdates.filter(u => u.type === 'heartbeat')
         const committed = fullUpdates.length > 0 ? await db.tx(async (conn) => {
-            const committed = []
+            const committedIds = new Set()
+            const dirtyRules = []
             for (const update of fullUpdates) {
-                const result = await runFullRuleUpdate(conn, update.ruleParams)
-                if (result.changes) committed.push(update)
-                else clearRuleRuntimeState?.(update.ruleParams[3])
+                if (update.ruleNoop) committedIds.add(update.ruleParams[3])
+                else dirtyRules.push(update)
             }
-            return committed
+            for (let i = 0; i < dirtyRules.length; i += RULE_UPDATE_CHUNK_SIZE) {
+                const rows = await runFullRuleUpdateBatch(conn, dirtyRules.slice(i, i + RULE_UPDATE_CHUNK_SIZE))
+                for (const row of rows || []) committedIds.add(row.id)
+            }
+            const committedRows = []
+            for (const update of fullUpdates) {
+                // A row the optimistic guard skipped keeps its runtime state: the next cycle
+                // retries it with the decrypt failures and check state it already had.
+                if (committedIds.has(update.ruleParams[3])) committedRows.push(update)
+            }
+            return committedRows
         }) : []
         await Promise.all(committed.map(async (update) => {
             if (!update.transitionEffect) return
@@ -105,22 +160,33 @@ export function createCommit({ nowMs, setRuleRuntimeState, getRuleRuntimeState, 
             }
         }))
         const allStats = [...committed, ...heartbeatUpdates]
-        if (allStats.length > 0) await db.tx(async (conn) => {
-            for (let si = 0; si < allStats.length; si += 100) {
-                const statChunk = allStats.slice(si, si + 100)
-                const statRows = statChunk.map((_, j) => `($${j * 5 + 1}, $${j * 5 + 2}, $${j * 5 + 3}, $${j * 5 + 4}, $${j * 5 + 5})`).join(',')
-                const statParams = statChunk.flatMap(u => u.statsParams)
-                await conn.run(`
-                    INSERT INTO autopilot_rule_stats (rule_id, stabilization, last_check, last_notification, updated_at)
-                    VALUES ${statRows}
-                    ON CONFLICT (rule_id) DO UPDATE SET
-                        stabilization = COALESCE(EXCLUDED.stabilization, autopilot_rule_stats.stabilization),
-                        last_check = EXCLUDED.last_check,
-                        last_notification = EXCLUDED.last_notification,
-                        updated_at = EXCLUDED.updated_at
-                `, statParams)
+        if (allStats.length > 0) {
+            await db.tx(async (conn) => {
+                for (let si = 0; si < allStats.length; si += 100) {
+                    const statChunk = allStats.slice(si, si + 100)
+                    const statRows = statChunk.map((_, j) => `($${j * 5 + 1}, $${j * 5 + 2}, $${j * 5 + 3}, $${j * 5 + 4}, $${j * 5 + 5})`).join(',')
+                    const statParams = statChunk.flatMap(u => u.statsParams)
+                    await conn.run(`
+                        INSERT INTO autopilot_rule_stats (rule_id, stabilization, last_check, last_notification, updated_at)
+                        VALUES ${statRows}
+                        ON CONFLICT (rule_id) DO UPDATE SET
+                            stabilization = COALESCE(EXCLUDED.stabilization, autopilot_rule_stats.stabilization),
+                            last_check = EXCLUDED.last_check,
+                            last_notification = EXCLUDED.last_notification,
+                            updated_at = EXCLUDED.updated_at
+                    `, statParams)
+                }
+            })
+            // The stats write committed: the planned stabilization is now persisted and may be
+            // skipped next cycle. A failed or abandoned flush leaves it unmarked, so it retries.
+            for (const update of allStats) {
+                if (!update.stabilizationToPersist) continue
+                const ruleId = update.statsParams[0]
+                const runtime = getRuleRuntimeState?.(ruleId)
+                if (runtime) setRuleRuntimeState(ruleId, { ...runtime, persistedStabilization: update.stabilizationToPersist })
             }
-        })
+        }
+        return committed
     }
 
     return { planCommit, flushUpdates }

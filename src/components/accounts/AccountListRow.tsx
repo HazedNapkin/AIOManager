@@ -8,7 +8,8 @@ import { usePhoneViewport } from '@/hooks/usePhoneViewport'
 import { AccountMediaPlayback, AccountWatchingNow } from './AccountMedia'
 import { useWatchingNow } from '@/hooks/useWatchingNow'
 import { useJellyfinActivity } from '@/hooks/useJellyfinActivity'
-import { accountMediaPlayback, mergeMediaItems } from '@/lib/jellyfin/activity'
+import { accountMediaPlayback, activityNowStatus, mergeMediaItems } from '@/lib/jellyfin/activity'
+import { RelativeTime } from '@/components/ui/relative-time'
 import { PlatformSourceChip } from '@/components/addons/PlatformSourceChip'
 import { accountPlatformSources } from '@/components/addons/platform-source'
 import { AccountStatChips } from './AccountStatChips'
@@ -21,7 +22,8 @@ import {
     DropdownMenuItem,
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { cn, maskEmailLevel, maskNameLevel, getTimeAgo } from '@/lib/utils'
+import { cn, maskEmailLevel, maskNameLevel } from '@/lib/utils'
+import { maxByNumericKey } from '@/lib/sort-keys'
 import { AlertTriangle, Pencil, RefreshCw, ChevronRight, StickyNote, AlertCircle, MoreVertical, RotateCw, Trash, Play } from 'lucide-react'
 import { useLibraryCache } from '@/store/libraryCache'
 import { activityForAccount } from '@/lib/account-activity-index'
@@ -81,7 +83,7 @@ export const AccountListRow = memo(function AccountListRow({
     const accountItems = useMemo(() => mergeMediaItems(cachedAccountItems, media.history), [cachedAccountItems, media.history])
     const lastWatched = useMemo(() => {
         if (accountItems.length === 0) return null
-        return [...accountItems].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0]
+        return maxByNumericKey(accountItems, item => new Date(item.timestamp).getTime()) ?? null
     }, [accountItems])
     const mediaPlayback = accountMediaPlayback(media.playback, lastWatched)
     const watchingNow = useWatchingNow(accountItems, !account.hideLastWatched)
@@ -176,7 +178,7 @@ export const AccountListRow = memo(function AccountListRow({
                     {!account.hideLastWatched && !mediaPlayback && watchingNow && (
                         <>
                             <span className="hidden shrink-0 sm:inline">·</span>
-                            <AccountWatchingNow name={watchingNow.name} compact />
+                            <AccountWatchingNow name={watchingNow.name} status={activityNowStatus(watchingNow) ?? 'playing'} compact />
                         </>
                     )}
                     {!account.hideLastWatched && !mediaPlayback && !watchingNow && lastWatched && (
@@ -184,7 +186,7 @@ export const AccountListRow = memo(function AccountListRow({
                             <span className="hidden shrink-0 sm:inline">·</span>
                             <span className="min-w-0 truncate">
                                 <Play className="mr-1 inline h-3 w-3 text-muted-foreground/60" /><span className="font-medium text-foreground/80">{lastWatched.name}</span>
-                                <span className="ml-1 text-[11px]">{getTimeAgo(new Date(lastWatched.timestamp))}</span>
+                                <span className="ml-1 text-[11px]"><RelativeTime timestamp={lastWatched.timestamp} /></span>
                             </span>
                         </>
                     )}
@@ -193,7 +195,7 @@ export const AccountListRow = memo(function AccountListRow({
                             <span className="shrink-0">·</span>
                             <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-warning">
                                 <AlertTriangle className="h-3 w-3" />
-                                Last synced {getTimeAgo(new Date(account.lastSync))}
+                                Last synced <RelativeTime timestamp={account.lastSync} />
                             </span>
                         </>
                     )}

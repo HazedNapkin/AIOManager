@@ -7,7 +7,7 @@ import { ToolbarShell } from '@/components/ui/toolbar-shell'
 import { TabsContent } from '@/components/ui/tabs'
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu'
 import { EmptyState } from '@/components/common/EmptyState'
-import { Trash2, ArrowLeft, Loader2, Mail, Lock, Key, RefreshCw, Eye, EyeOff, QrCode, BookOpen, ChevronDown, Users, Power, Zap, TriangleAlert, KeyRound } from 'lucide-react'
+import { Trash2, ArrowLeft, Loader2, Mail, Lock, Key, RefreshCw, Eye, EyeOff, QrCode, BookOpen, Users, Power, Zap, TriangleAlert, KeyRound } from 'lucide-react'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useConnectionStore } from '@/store/connectionStore'
 import { useAccountStore, getCachedAuthKey, getEncryptionKey, getAccountEmail, getStremioConnection } from '@/store/accountStore'
@@ -50,7 +50,9 @@ import { StremioMembershipCard, StremioSupportersBadge, type StremioMembershipSt
 import { ProfileRosterRow } from './ProfileRosterRow'
 import { connectionPresentation } from './connection-state'
 import { useUIStore } from '@/store/uiStore'
-import { addStremioProfileAccount, findAccountByAuthKey } from '@/store/account/profileQuickAdd'
+import { addStremioProfileAccount, addStremioProfileConnection } from '@/store/account/profileQuickAdd'
+import { acquireSyncLock } from '@/store/sync-store-helpers'
+import { getActiveWorkspaceId } from '@/lib/workspace-persistence'
 import { getProfileClaims, resolveProfileState, profileClaimKey } from '@/lib/profile-claims'
 import type { ProfileRosterState } from '@/lib/profile-claims'
 import {
@@ -1063,11 +1065,12 @@ function HydraCredentialsSection({ accountId, connection }: { accountId: string;
     )
 }
 
-function SupportersProfilesRoster({ accountId, connection }: { accountId: string; connection: Connection }) {
+type StremioRosterProfile = { id: string; name: string; hasPin: boolean; locked: boolean }
+
+function StremioProfilesRoster({ accountId, connection }: { accountId: string; connection: Connection }) {
     const account = useAccountStore(s => s.accounts.find(a => a.id === accountId))
     const accounts = useAccountStore(s => s.accounts)
-    const updateConnection = useConnectionStore(s => s.updateConnection)
-    const [profiles, setProfiles] = useState<Array<{ id: string; name: string; avatar?: string }>>([])
+    const [profiles, setProfiles] = useState<StremioRosterProfile[]>([])
     const [loading, setLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
     const selfUserId = useRef('')
@@ -1079,7 +1082,7 @@ function SupportersProfilesRoster({ accountId, connection }: { accountId: string
         setLoading(true)
         setError(null)
         try {
-            // Supporters profiles belong to the login being edited; the canonical key
+            // Profiles belong to the login being edited; the canonical key
             // would list a different user's profiles on a secondary card. The shared
             // GetUser cache is keyed per auth key, so a secondary never sees the
             // canonical login's cached user.
@@ -1090,7 +1093,10 @@ function SupportersProfilesRoster({ accountId, connection }: { accountId: string
             selfUserId.current = user._id || ''
             const userProfiles = user.premiumPrefs?.userProfiles
             if (userProfiles) {
-                setProfiles(Object.values(userProfiles).map(p => ({ id: p.id, name: p.name, avatar: p.avatar })))
+                // Stremio keys each profile by its id and does not repeat the id inside the entry.
+                setProfiles(Object.entries(userProfiles).map(([id, p]) => ({
+                    id, name: p.name || 'Stremio profile', hasPin: p.hasPin === true, locked: p.locked === true,
+                })))
             } else {
                 setProfiles([])
             }
@@ -1116,55 +1122,86 @@ function SupportersProfilesRoster({ accountId, connection }: { accountId: string
         useUIStore.getState().openAddAccountDialog(owner)
     }
 
-    const [pasteFor, setPasteFor] = useState<{ id: string; name: string } | null>(null)
-    const [pasteName, setPasteName] = useState('')
+    const [selected, setSelected] = useState<StremioRosterProfile | null>(null)
+    const [name, setName] = useState('')
+    const [destination, setDestination] = useState<'new' | 'existing'>('new')
+    const [targetAccountId, setTargetAccountId] = useState(accountId)
+    const [pin, setPin] = useState('')
+    const [manual, setManual] = useState(false)
     const [pasteKey, setPasteKey] = useState('')
     const [adding, setAdding] = useState(false)
-    const [showKeyHelp, setShowKeyHelp] = useState(false)
+    const [addError, setAddError] = useState<string | null>(null)
+    const pendingAdd = useRef(false)
 
-    const openPaste = (p: { id: string; name: string }) => {
-        setPasteFor(p)
-        setPasteName(p.name)
+    const resetForm = (profile: StremioRosterProfile | null) => {
+        setSelected(profile)
+        setName(profile?.name || '')
+        setDestination('new')
+        setTargetAccountId(accountId)
+        setPin('')
+        setManual(false)
         setPasteKey('')
+        setAddError(null)
     }
 
-    const confirmPaste = async () => {
-        if (!pasteFor || !pasteKey.trim() || adding) return
+    const missingInput = (manual && !pasteKey.trim()) || (!manual && selected?.hasPin && !/^\d{4}$/.test(pin)) ||
+        (destination === 'existing' && !accounts.some(a => a.id === targetAccountId))
+
+    const confirmProfile = async () => {
+        if (!selected || selected.locked || missingInput || pendingAdd.current) return
+        pendingAdd.current = true
         setAdding(true)
-        let createdId: string | null = null
+        setAddError(null)
         try {
-            const result = await addStremioProfileAccount(
-                pasteKey.trim(),
-                pasteName.trim() || pasteFor.name,
-            )
-            createdId = result.accountId
+            const workspace = getActiveWorkspaceId()
+            const key = getEncryptionKey()
+            const encrypted = stremioConnectionAuthKey(connection)
+            if (!encrypted) throw new Error('Reconnect this Stremio login and try again.')
+            const assertSourceCurrent = () => {
+                if (getActiveWorkspaceId() !== workspace || useAuthStore.getState().encryptionKey !== key) {
+                    throw new Error('Your workspace changed while linking this profile. Reopen Profiles and try again.')
+                }
+                const source = useAccountStore.getState().accounts.find(a => a.id === accountId)
+                const current = source?.connections?.find(c => c.id === connection.id) || (source && getStremioConnection(source))
+                if (current?.id !== connection.id || current.generation !== connection.generation || current.enabled === false ||
+                    current.platform !== 'stremio' || current.credentials?.authKey !== encrypted) {
+                    throw new Error('This Stremio login changed. Reopen the connection and try again.')
+                }
+            }
+            assertSourceCurrent()
+            let authKey = pasteKey.trim()
+            if (!manual) {
+                const mainKey = await getCachedAuthKey(encrypted, key)
+                assertSourceCurrent()
+                authKey = (await stremioClient.authenticateProfile(mainKey, selected.id, pin, accountId)).authKey
+                assertSourceCurrent()
+            }
+            // The unlock pull and the save both update the workspace. Take a fresh
+            // view after the pull while retaining the session Stremio already issued.
+            const releaseSyncLock = await acquireSyncLock()
+            let result: { skipped: boolean }
+            try {
+                assertSourceCurrent()
+                result = destination === 'existing'
+                    ? await addStremioProfileConnection({
+                        accountId: targetAccountId, authKey, profileId: selected.id, name: selected.name, assertSourceCurrent,
+                    })
+                    : await addStremioProfileAccount(authKey, name.trim() || selected.name, selected.id, undefined, assertSourceCurrent)
+            } finally {
+                releaseSyncLock()
+            }
             if (result.skipped) {
-                toast({ title: 'Already added', description: 'This profile is already an account here.' })
+                toast({ title: 'Already added', description: 'This profile is already linked.' })
+            } else {
+                toast({ title: destination === 'existing' ? 'Connection added' : 'Account added' })
             }
-            // Stamp the claim on the skipped path too: a first attempt that created
-            // the account but died before stamping would otherwise stay unclaimed
-            // forever while every retry reports "Already added".
-            const targetId = createdId ?? (await findAccountByAuthKey(pasteKey.trim()))
-            const target = targetId ? useAccountStore.getState().accounts.find(a => a.id === targetId) : undefined
-            const stremioConn = target?.connections?.find(c => c.platform === 'stremio')
-            if (target && stremioConn && !stremioConn.credentials?.stremioProfileId) {
-                await updateConnection(target.id, stremioConn.id, {
-                    credentials: { ...stremioConn.credentials, stremioProfileId: pasteFor.id },
-                })
-            }
-            if (!result.skipped) {
-                toast({ title: 'Account added' })
-            }
-            setPasteFor(null)
-            setPasteKey('')
+            resetForm(null)
             await loadProfiles()
         } catch (err) {
-            toast({
-                title: createdId ? 'Account added, but the profile stamp failed' : 'Could not add this auth key',
-                description: createdId ? 'The account exists; retry this profile to link it.' : errMsg(err),
-                variant: createdId ? 'warning' : 'destructive',
-            })
+            setAddError(errMsg(err, 'Could not add this profile. Try again.'))
+            setPin('')
         } finally {
+            pendingAdd.current = false
             setAdding(false)
         }
     }
@@ -1177,12 +1214,9 @@ function SupportersProfilesRoster({ accountId, connection }: { accountId: string
             {/* Same section head vocabulary as the Nuvio profile roster so both
                 connection surfaces read as one layout language: live count and
                 reload, never an invented number. */}
-            <TabToolbar label="Supporters profiles" count={loading ? undefined : profiles.length} loading={loading} onReload={() => { void loadProfiles() }} icon={<Users className="h-3.5 w-3.5" />} />
+            <TabToolbar label="Profiles" count={loading ? undefined : profiles.length} loading={loading} onReload={() => { void loadProfiles() }} icon={<Users className="h-3.5 w-3.5" />} />
             <div className="-mt-2.5 min-w-0">
-                <p className="text-xs text-muted-foreground">Each Supporters profile can become its own fully managed account.</p>
-                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground/80">
-                    Adding a profile as an account makes it a full account, just like the ones you already manage: its own addons, its own watch history. It stays on the same Stremio login and nothing changes on Stremio. You can delete the account anytime.
-                </p>
+                <p className="text-xs text-muted-foreground">Add a profile as a new account or link it to an account you already manage.</p>
             </div>
 
             {loading ? (
@@ -1197,7 +1231,7 @@ function SupportersProfilesRoster({ accountId, connection }: { accountId: string
                     </Button>
                 </>
             ) : profiles.length === 0 ? (
-                <p className="py-2 text-xs text-muted-foreground">No Supporters profiles found on this login.</p>
+                <p className="py-2 text-xs text-muted-foreground">No profiles on this login yet. Add them in Stremio, then reload.</p>
             ) : (
                 <>
                     <div className="space-y-1.5">
@@ -1210,102 +1244,81 @@ function SupportersProfilesRoster({ accountId, connection }: { accountId: string
                                         profile={{ name: p.name, index: i + 1 }}
                                         state={state}
                                         claimedBy={claim}
-                                        onAdd={() => openPaste(p)}
+                                        onAdd={() => resetForm(p)}
                                         onNavigate={() => claim && navigateToClaimant(claim.accountId)}
+                                        addLabel={p.locked ? 'Locked in Stremio' : 'Add profile'}
+                                        disabled={adding || (p.locked && state === 'unclaimed')}
                                     />
                                 </div>
                             )
                         })}
                     </div>
 
-                    {pasteFor && (
-                        <div data-theme-part="panel" className="rounded-2xl border border-border/40 bg-card p-3 space-y-2.5 shadow-sm">
-                            <p className="text-xs font-medium">Add <strong>{pasteFor.name}</strong> as its own account</p>
+                    {selected && (
+                        <div data-theme-part="panel" role="group" aria-label={`Add ${selected.name}`}
+                            className="space-y-2.5 rounded-2xl border border-border/40 bg-card p-3 shadow-sm"
+                            onKeyDown={event => {
+                                if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+                                    event.preventDefault()
+                                    void confirmProfile()
+                                }
+                            }}>
+                            <p className="text-xs font-medium">Add <strong>{selected.name}</strong></p>
                             <div className="space-y-1">
-                                <Label htmlFor={`supporters-name-${pasteFor.id}`} className="text-[11px] text-muted-foreground">Account name</Label>
-                                <Input
-                                    id={`supporters-name-${pasteFor.id}`}
-                                    value={pasteName}
-                                    onChange={e => setPasteName(e.target.value)}
-                                    className="h-8 text-xs"
-                                />
+                                <Label htmlFor="stremio-profile-destination">Add to</Label>
+                                <select id="stremio-profile-destination" value={destination} disabled={adding}
+                                    onChange={event => setDestination(event.target.value === 'existing' ? 'existing' : 'new')}
+                                    className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm">
+                                    <option value="new">New AIOManager account</option>
+                                    <option value="existing">Existing account</option>
+                                </select>
                             </div>
-                            <div className="space-y-1">
-                                <Label htmlFor={`supporters-key-${pasteFor.id}`} className="text-[11px] text-muted-foreground">Auth key from web.stremio.com</Label>
-                                <Input
-                                    id={`supporters-key-${pasteFor.id}`}
-                                    type="password"
-                                    value={pasteKey}
-                                    onChange={e => setPasteKey(e.target.value)}
-                                    placeholder="Paste this profile's auth key"
-                                    className="h-8 font-mono text-xs"
-                                    autoFocus
-                                    onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void confirmPaste() } }}
-                                />
-                            </div>
+                            {destination === 'new' ? (
+                                <div className="space-y-1">
+                                    <Label htmlFor="stremio-profile-name">Account name</Label>
+                                    <Input id="stremio-profile-name" value={name} onChange={event => setName(event.target.value)} disabled={adding} />
+                                </div>
+                            ) : (
+                                <div className="space-y-1">
+                                    <Label htmlFor="stremio-profile-account">AIOManager account</Label>
+                                    <select id="stremio-profile-account" value={targetAccountId} disabled={adding}
+                                        onChange={event => setTargetAccountId(event.target.value)}
+                                        className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm">
+                                        {accounts.map(target => <option key={target.id} value={target.id}>{target.name}</option>)}
+                                    </select>
+                                </div>
+                            )}
+                            {selected.hasPin && !manual && (
+                                <div className="space-y-1">
+                                    <Label htmlFor="stremio-profile-pin">Stremio profile PIN</Label>
+                                    <Input id="stremio-profile-pin" type="password" inputMode="numeric" autoComplete="off" maxLength={4}
+                                        value={pin} onChange={event => setPin(event.target.value.replace(/[^0-9]/g, ''))} disabled={adding} />
+                                </div>
+                            )}
+                            {manual && (
+                                <div className="space-y-1">
+                                    <Label htmlFor="stremio-profile-key">Stremio profile auth key</Label>
+                                    <Input id="stremio-profile-key" type="password" autoComplete="off"
+                                        value={pasteKey} onChange={event => setPasteKey(event.target.value)} disabled={adding} />
+                                </div>
+                            )}
+                            {addError && <p role="alert" className="text-xs text-destructive">{addError}</p>}
                             <div className="flex gap-2">
-                                <Button variant="subtle" size="sm" className="h-7 flex-1 text-xs" onClick={() => setPasteFor(null)} disabled={adding}>Cancel</Button>
-                                <Button size="sm" className="h-7 flex-1 text-xs" onClick={() => void confirmPaste()} disabled={adding || !pasteKey.trim()}>
-                                    {adding ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
-                                    Add as account
+                                <Button type="button" variant="subtle" size="sm" className="flex-1" onClick={() => resetForm(null)} disabled={adding}>Cancel</Button>
+                                <Button type="button" size="sm" className="flex-1" onClick={() => void confirmProfile()} disabled={adding || missingInput}>
+                                    {adding && <Loader2 className="h-3 w-3 animate-spin" />}
+                                    {destination === 'existing' ? 'Add connection' : 'Add profile'}
                                 </Button>
                             </div>
+                            <Button type="button" variant="ghost" size="sm" disabled={adding}
+                                onClick={() => { setManual(!manual); setPin(''); setPasteKey(''); setAddError(null) }}>
+                                {manual ? 'Use the connected Stremio login' : 'Use a profile auth key instead'}
+                            </Button>
                         </div>
                     )}
                 </>
             )}
 
-            <div data-theme-part="panel" className="rounded-xl border border-border/30 bg-muted/20">
-                <button
-                    type="button"
-                    data-theme-part="button"
-                    onClick={() => setShowKeyHelp(s => !s)}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left"
-                >
-                    <span className="text-xs font-semibold">How to get a profile's auth key</span>
-                    <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                        Don't know how?
-                        <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', showKeyHelp && 'rotate-180')} />
-                    </span>
-                </button>
-                {showKeyHelp && (
-                    <div className="space-y-2.5 border-t border-border/30 px-3 py-3">
-                        <ol className="space-y-1.5 text-xs leading-relaxed text-muted-foreground">
-                            <li className="flex gap-2">
-                                <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-bold text-primary mt-0.5">1</span>
-                                <span>
-                                    Go to <a href="https://web.stremio.com/" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">web.stremio.com</a> and switch to the profile you want to add.
-                                </span>
-                            </li>
-                            <li className="flex gap-2">
-                                <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-bold text-primary mt-0.5">2</span>
-                                <span className="min-w-0 flex-1">
-                                    Open the browser console (<kbd className="px-1 py-0.5 rounded bg-muted border border-border text-[10px]">F12</kbd>) and run:
-                                    <pre
-                                        data-theme-part="field"
-                                        className="mt-1 select-all cursor-pointer overflow-x-auto rounded-lg bg-muted/60 border border-border/40 px-2 py-1 font-mono text-[10px] text-muted-foreground hover:bg-muted transition-colors"
-                                        onClick={(e) => {
-                                            const target = e.currentTarget
-                                            const selection = window.getSelection()
-                                            const range = document.createRange()
-                                            range.selectNodeContents(target)
-                                            selection?.removeAllRanges()
-                                            selection?.addRange(range)
-                                        }}
-                                    >localStorage.getItem("profile")</pre>
-                                </span>
-                            </li>
-                            <li className="flex gap-2">
-                                <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-bold text-primary mt-0.5">3</span>
-                                <span>Copy the <span className="font-mono text-[10px]">authKey</span> value from the result, come back here, and paste it into the profile's Add as account box.</span>
-                            </li>
-                        </ol>
-                        <p className="text-[11px] text-muted-foreground/70 border-t border-border/30 pt-2">
-                            Stremio keeps profile control inside its own apps, so each profile needs its own key. Nuvio profiles are added with one tap on the Nuvio side. Full walkthrough in the <a href="/kronorium" target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">Kronorium</a>.
-                        </p>
-                    </div>
-                )}
-            </div>
         </div>
     )
 }
@@ -1545,7 +1558,7 @@ export function ConnectionEditPanel({
         : isStremio && !connection.credentials?.authKey ? 'Sign in first.'
             : kind === 'other' ? 'This connection has no test.' : undefined
 
-    const tabs: WorkspaceTabItem[] = workspaceTabsFor(kind, { supportersProfiles: isStremio && premium?.active === true })
+    const tabs: WorkspaceTabItem[] = workspaceTabsFor(kind)
     const tab = resolveWorkspaceTab(tabs, tabState)
 
     const handleTest = async () => {
@@ -1741,11 +1754,11 @@ export function ConnectionEditPanel({
                     </div>
                 </TabsContent>
 
-                {isStremio && premium?.active && (
+                {isStremio && (
                     <TabsContent value="profiles">
                         {vaultLocked
-                            ? <VaultLockedNotice>Unlock your vault to load this login's Supporters profiles.</VaultLockedNotice>
-                            : <SupportersProfilesRoster accountId={accountId} connection={connection} />}
+                            ? <VaultLockedNotice>Unlock your vault to load this login's profiles.</VaultLockedNotice>
+                            : <StremioProfilesRoster accountId={accountId} connection={connection} />}
                     </TabsContent>
                 )}
                 {isStremio && (

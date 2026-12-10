@@ -12,6 +12,7 @@ import { canApplyMediaReadFailure, type MediaReadSession } from '@/lib/jellyfin/
 import { stremioAuthKeyMirrorAfterRemoval, stremioConnectionsOf } from '@/lib/connection-identity'
 import { acknowledgeConnectionRestores, addConnectionRemovals, PERMANENT_CONNECTION_REMOVAL } from '@/lib/connection-removals'
 import { noteStremioCanonicalRepoint, noteStremioLoginsRemoved } from '@/lib/stremio-repoint'
+import { legacyConnectionGeneration } from '@/lib/connection-generation'
 
 /**
  * Canonical Stremio identity transitions: returns the demoted canonical connection id
@@ -60,7 +61,6 @@ interface ConnectionStore {
     addConnection: (accountId: string, connection: Omit<Connection, 'id' | 'lastSync' | 'lastKnownAddonCount' | 'consecutiveFailures'>, options?: { assertCurrent?: () => void }) => Promise<void>
     removeConnection: (accountId: string, connectionId: string, options?: ConnectionRemovalOptions) => Promise<void>
     updateConnection: (accountId: string, connectionId: string, updates: Partial<Connection>, mediaReadSession?: MediaReadSession) => Promise<void>
-    setPrimaryConnection: (accountId: string, connectionId: string) => Promise<void>
     toggleConnection: (accountId: string, connectionId: string) => Promise<void>
     syncConnections: (accountId: string) => Promise<void>
     refreshConnectionStates: (accountId: string) => Promise<void>
@@ -303,6 +303,11 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
         if (partial.platform === 'jellyfin' && !useAccountStore.getState().accounts.some(a => a.id === accountId)) {
             throw new Error('This account no longer exists. Reload and add the media connection again.')
         }
+        const legacyStremioId = `${accountId}:stremio`
+        const legacyStremioGeneration = partial.platform === 'stremio'
+            ? await legacyConnectionGeneration(accountId, legacyStremioId)
+            : undefined
+        options?.assertCurrent?.()
         const connection: Connection = {
             id: safeUUID(),
             // Incarnation token (SOL-R1-BETA-04): every add of a connection id starts a
@@ -397,13 +402,33 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
             // local account can manage several remote logins on the same platform. The
             // canonical addon connection is never displaced — the first addon
             // connection stays primary and later logins bind as secondaries.
+            const currentConnections = account.connections || []
+            const legacyStremio = connection.platform === 'stremio'
+                && currentConnections.every(existing => existing.id !== legacyStremioId)
+                && stremioConnectionsOf(currentConnections).length === 0
+                && (account.authKey || '').length > 60
+                ? {
+                    id: legacyStremioId,
+                    generation: legacyStremioGeneration,
+                    platform: 'stremio',
+                    connectionType: 'native' as const,
+                    enabled: true,
+                    status: account.status,
+                    credentials: { authKey: account.authKey, ...(account.email ? { email: account.email } : {}) },
+                    lastSync: 0,
+                    lastKnownAddonCount: 0,
+                    capabilities: ['addons'],
+                    consecutiveFailures: 0,
+                } satisfies Connection
+                : undefined
+            const addedConnections = [...(legacyStremio ? [legacyStremio] : []), ...currentConnections, connection]
             return {
                 ...account,
-                connections: [...(account.connections || []), connection],
+                connections: addedConnections,
                 // A deliberate re-add acknowledges any removal marker for this id (an
                 // acknowledgement, not a local erase: it must survive the next sync).
-                ...acknowledgeConnectionRestores(account, [connection.id]),
-                primaryConnectionId: account.primaryConnectionId || (isAddonConnection(connection) ? connection.id : undefined),
+                ...acknowledgeConnectionRestores(account, [legacyStremio?.id, connection.id].filter((id): id is string => Boolean(id))),
+                primaryConnectionId: account.primaryConnectionId || legacyStremio?.id || (isAddonConnection(connection) ? connection.id : undefined),
             }
         }, options?.assertCurrent)
         options?.assertCurrent?.()
@@ -558,25 +583,6 @@ export const useConnectionStore = create<ConnectionStore>((set, get) => ({
         if (matched && touchesEnvelope(updates)) triggerSync()
     },
 
-    setPrimaryConnection: async (accountId, connectionId) => {
-        let changed = false
-        const accountBefore = useAccountStore.getState().accounts.find(a => a.id === accountId)
-        let demotedId: string | undefined
-        await updateAccount(accountId, account => {
-            const primaryConnectionId = account.connections?.some(c => c.id === connectionId && isAddonConnection(c))
-                ? connectionId : account.primaryConnectionId
-            changed = primaryConnectionId !== account.primaryConnectionId
-            return { ...account, primaryConnectionId }
-        })
-        if (changed && accountBefore && accountBefore.primaryConnectionId !== connectionId) {
-            // Primary switched: if the stremio canonical moved to a different stored
-            // login, migrate the demoted login's bare-scope history and notify the server.
-            demotedId = demotedStremioCanonical(accountBefore, connectionId)
-            const promotedIsStremio = stremioConnectionsOf(accountBefore.connections).some(c => c.id === connectionId)
-            if (demotedId) applyStremioCanonicalTransition(accountId, demotedId, promotedIsStremio ? connectionId : undefined, stremioConnectionsOf(accountBefore.connections).length)
-        }
-        if (changed) triggerSync()
-    },
 
     toggleConnection: async (accountId, connectionId) => {
         let wasEnabled: boolean | undefined

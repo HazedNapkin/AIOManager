@@ -4,8 +4,10 @@ import { decrypt } from '../crypto.js'
 import { FALLBACK_KEYS } from '../keys.js'
 import { trace, traceEnabled } from '../utils/trace.js'
 import { connectionEffectiveAddons, connectionExcludedUrls, chainGuardFailureWithExclusions } from '../utils/addon-destinations.js'
+import { pruneUnmanagedLive } from '../utils/live-addon-prune.js'
 import { REFRESH_BUFFER_MS, baseUrlOutranks, readNuvioSealedBundles } from './token-refresh.js'
 import { invalidateCredentialBundleCache } from './credential-bundle-cache.js'
+import { invalidateAccountPlatformReads, clearAllPlatformReads } from '../autopilot/v1/cycle-cache.js'
 import { isLocalHostname } from '../hydra/client.js'
 import { invalidateCanonicalByAuthKey } from '../hydra/canonical-cache.js'
 import { AuthStateError, StateUnavailableError, ReadOnlyReplicaError } from '../admin/account-state.js'
@@ -30,11 +32,16 @@ export function invalidateConnectionCache(syncUser = null) {
     invalidateCredentialBundleCache(syncUser)
     if (!syncUser) {
         connectionCache.clear()
+        clearAllPlatformReads()
         return
     }
+    const accounts = new Set()
     for (const [key, entry] of connectionCache) {
-        if (entry.syncUser === syncUser) connectionCache.delete(key)
+        if (entry.syncUser !== syncUser) continue
+        try { accounts.add(JSON.parse(key)[0]) } catch { }
+        connectionCache.delete(key)
     }
+    for (const accountId of accounts) invalidateAccountPlatformReads(accountId)
 }
 
 // Owner-scoped helpers for the Dashboard cache-clear repair: they delete only that
@@ -101,12 +108,7 @@ function buildNativeConnection(type, row, accountId, bundle) {
     }
 }
 
-async function resolveConnections(accountId, syncUser = null) {
-    // Legacy rules need an owner before they may read provider credentials.
-    if (!syncUser) {
-        trace('reconciler', 'resolveConnections.skip', { accountId, reason: 'no-owner' })
-        return []
-    }
+async function resolveConnectionsUncached(accountId, syncUser) {
     const cacheKey = JSON.stringify([accountId, syncUser])
     const hit = connectionCache.get(cacheKey)
     if (hit && Date.now() - hit.at < CONNECTION_CACHE_TTL_MS) {
@@ -232,6 +234,25 @@ async function resolveConnections(accountId, syncUser = null) {
     return connections
 }
 
+// A cycle-scoped readCache shares one resolve across an account's rules; the
+// connection generation rides the key so a credential write misses. Callers get a copy.
+async function resolveConnections(accountId, syncUser = null, readCache = null) {
+    // Legacy rules need an owner before they may read provider credentials.
+    if (!syncUser) {
+        trace('reconciler', 'resolveConnections.skip', { accountId, reason: 'no-owner' })
+        return []
+    }
+    const load = () => resolveConnectionsUncached(accountId, syncUser)
+    if (!readCache?.getOrLoad) return load()
+    const generation = connectionCacheGeneration
+    const key = `${accountId}\0connections\0${syncUser}\0${generation}`
+    const connections = structuredClone(await readCache.getOrLoad(key, load))
+    // The clone is not the object the loader registered: mark it with the generation
+    // it was resolved under so a token refresh is not mistaken for a stale login.
+    for (const connection of connections) storedConnections.set(connection, generation)
+    return connections
+}
+
 const isHydraOutbound = (c) =>
     c?.platform === 'hydra' ||
     c?.driverType === 'hydra' || c?.driverType === 'hydra-outbound' ||
@@ -343,7 +364,7 @@ async function loadDriver(platform, credentials, connection) {
     return null
 }
 
-async function readPlatformAddons(driver, connection) {
+function readPlatformAddonsUncached(driver, connection) {
     const c = connection.credentials
     if (connection.platform === 'stremio' && !isHydraOutbound(connection)) {
         return driver.readAddons(c.authKey)
@@ -355,6 +376,23 @@ async function readPlatformAddons(driver, connection) {
         return driver.readAddons()
     }
     return []
+}
+
+async function readPlatformAddons(driver, connection, platformRead = null) {
+    if (!platformRead?.getOrLoad) return readPlatformAddonsUncached(driver, connection)
+    // Plain Stremio already reads through liveRead, which every Stremio write path retires
+    // (including out-of-band route writes), so caching it again would only add a stale copy.
+    if (connection.platform === 'stremio' && !isHydraOutbound(connection)) {
+        return readPlatformAddonsUncached(driver, connection)
+    }
+    // The connection generation rides the key so a mid-cycle re-auth under the same
+    // connection id can never serve a pre-auth list.
+    const key = `${connection.accountId || ''}\0${connectionCacheGeneration}\0${connection.platform}\0${connection.id}`
+    const pending = platformRead.getOrLoad(key, () => readPlatformAddonsUncached(driver, connection))
+    // Only a real list is cacheable: a null/malformed answer is retried next time.
+    pending.then(value => { if (!Array.isArray(value)) platformRead.delete(key) }, () => { })
+    // Callers get their own array so one rule's mutation cannot corrupt another's cache.
+    return pending.then(value => Array.isArray(value) ? value.slice() : value)
 }
 
 export function applyCustomMetadata(addon) {
@@ -441,16 +479,17 @@ function enqueuePlatformWrite(connection, run) {
 // resurrect a deletion this write is supposed to land.
 // `excludedUrls` (normalized) are this connection's destination-policy removals: a
 // deliberately excluded member must never be mirrored back as a foreign row either.
-async function reconcileForeignChains(driver, connection, canonical, requiredUrls, foreignChainUrls, excludedUrls = null, managedChains = null, preserveUrls = null, observeLive = null, preserveLiveChain = false, liveBase = false) {
+async function reconcileForeignChains(driver, connection, canonical, requiredUrls, foreignChainUrls, excludedUrls = null, managedChains = null, preserveUrls = null, observeLive = null, preserveLiveChain = false, pruneState = null, platformRead = null, liveBase = false) {
     const foreign = new Set((Array.isArray(foreignChainUrls) ? foreignChainUrls : []).map(u => normalizeUrl(u)))
     const own = new Set((Array.isArray(requiredUrls) ? requiredUrls : []).map(u => normalizeUrl(u)))
     const preserved = new Set((Array.isArray(preserveUrls) ? preserveUrls : []).map(normalizeUrl).filter(Boolean))
+    if (pruneState) { pruneState.liveCount = 0; pruneState.pruned = [] }
     if (!liveBase && foreign.size === 0 && own.size === 0 && preserved.size === 0 && !preserveLiveChain) return canonical
     const excluded = excludedUrls instanceof Set && excludedUrls.size > 0 ? excludedUrls : null
     const urlOf = (a) => normalizeUrl(a?.transportUrl || a?.url || '')
     let live = []
     try {
-        live = await readPlatformAddons(driver, connection)
+        live = await readPlatformAddons(driver, connection, platformRead)
     } catch (err) {
         // A live-based write never falls back to the stored snapshot: that snapshot is what
         // resurrects addons an external manager already removed.
@@ -460,6 +499,7 @@ async function reconcileForeignChains(driver, connection, canonical, requiredUrl
         return canonical
     }
     if (!Array.isArray(live)) return preserved.size > 0 || preserveLiveChain || liveBase ? null : canonical
+    if (pruneState) pruneState.liveCount = live.length
     if (liveBase) {
         // An empty live read is indistinguishable from a failed one; skip rather than rebuild from nothing.
         if (live.length === 0) return null
@@ -484,6 +524,29 @@ async function reconcileForeignChains(driver, connection, canonical, requiredUrl
     if (live.length === 0 && preserved.size === 0) return canonical
 
     let out = canonical.filter(a => !foreign.has(urlOf(a)))
+    // Connection-only enforcement: the stored snapshot is the account's whole addon list, so
+    // it can carry an addon the user has since removed from THIS non-Stremio provider. When
+    // the provider returned a non-empty live list, an enabled, unmanaged, non-excluded entry
+    // absent from it (by normalized URL or manifest id) is a real removal and must not be
+    // written back. Disabled entries, managed/sibling chain members, preserved (contested)
+    // URLs and destination-policy exclusions are legitimately absent and stay. An empty or
+    // failed live read proves nothing, so it never prunes.
+    if (pruneState && live.length > 0) {
+        const chainUrls = [...own, ...foreign, ...preserved]
+        for (const chain of managedChains || []) {
+            for (const u of chain?.urls || []) { const n = normalizeUrl(u); if (n) chainUrls.push(n) }
+            const target = normalizeUrl(chain?.target || '')
+            if (target) chainUrls.push(target)
+        }
+        const pruned = pruneUnmanagedLive(out, live, {
+            chainUrls,
+            preserveUrls: [...preserved],
+            excludedUrls: excluded,
+            normalize: normalizeUrl,
+        })
+        out = pruned.list
+        pruneState.pruned = pruned.pruned
+    }
     const present = new Set(out.map(urlOf))
     for (const row of live) {
         const url = urlOf(row)
@@ -638,8 +701,11 @@ export function rebaseOnLiveCollection(canonical, live, chainUrls) {
 // applies and the write that follows cannot interleave with another writer's (the read
 // target is the platform's own list, which a concurrent writer would otherwise change
 // between our read and our write). It returns { list } or { skip, reason }.
-async function writePlatformAddons(driver, connection, addons, source, prep = null, beforeWrite = null) {
+async function writePlatformAddons(driver, connection, addons, source, prep = null, beforeWrite = null, platformRead = null) {
     const c = connection.credentials
+    // Every write path retires this connection's cached live read, so the next
+    // reader observes the list we just wrote.
+    const retireRead = () => platformRead?.invalidateConnection?.(connection.accountId, connection.id)
     return enqueuePlatformWrite(connection, async () => {
         let list = addons
         if (typeof prep === 'function') {
@@ -651,7 +717,7 @@ async function writePlatformAddons(driver, connection, addons, source, prep = nu
         const prepared = wireList.map(a => {
             const withMeta = applyCustomMetadata(a)
             // R9: drivers and the provider wire receive projected provider data only.
-            // The internal destination policy never ships — unlike note/metadata it
+            // The internal destination policy never ships: unlike note/metadata it
             // is not user content for the platform.
             if (!withMeta?.destinations) return withMeta
             const { destinations, ...rest } = withMeta
@@ -665,14 +731,23 @@ async function writePlatformAddons(driver, connection, addons, source, prep = nu
                 return await driver.writeAddons(c.authKey, prepared)
             } finally {
                 invalidateCanonicalByAuthKey(c.authKey)
+                retireRead()
             }
         }
         if (connection.platform === 'nuvio') {
             if (!c?.accessToken) { const e = new Error('Nuvio credentials not loaded, re-authenticate this connection'); e.isAuthError = true; throw e }
-            return driver.writeAddons(c.accessToken, prepared, c.profileId)
+            try {
+                return await driver.writeAddons(c.accessToken, prepared, c.profileId)
+            } finally {
+                retireRead()
+            }
         }
         if (isHydraOutbound(connection)) {
-            return driver.writeAddons(prepared)
+            try {
+                return await driver.writeAddons(prepared)
+            } finally {
+                retireRead()
+            }
         }
     })
 }
@@ -900,7 +975,7 @@ export function createReconciler(fastify) {
 
                 let needsWrite = true
                 try {
-                    const platformAddons = await readPlatformAddons(driver, connection)
+                    const platformAddons = await readPlatformAddons(driver, connection, opts.platformRead)
                     const platformUrlSet = new Set(platformAddons.map(a => normalizeUrl(a.transportUrl || a.url)))
                     // E2 enforcement lives here: a platform row the policy excludes
                     // makes the sets differ, so the projected write REMOVES it.
@@ -934,7 +1009,7 @@ export function createReconciler(fastify) {
                     const outcome = await writePlatformAddons(driver, connection, effective, 'reconcile', opts.canWrite ? async list => {
                         if (!await opts.canWrite()) return { skip: true, reason: 'rule-paused' }
                         return { list }
-                    } : null, opts.workerFence)
+                    } : null, opts.workerFence, opts.platformRead)
                     if (outcome?.skipped) { outcomes[connId] = { outcome: 'skipped', reason: outcome.reason }; continue }
                     changes.push({ type: 'restore', url: '', platform: connection.platform, primary: false })
                 }
@@ -981,6 +1056,9 @@ export function createReconciler(fastify) {
         let chainGuardSkipped = false
         let recoveredAddons = []
         const conflictHolds = {}
+        // Connection-only pruning evidence: per connection, the live-read size and the
+        // enabled/unmanaged/non-excluded snapshot URLs the write dropped.
+        const pruneStates = new Map()
 
         for (const connection of (connections || []).filter(c => c.enabled && c.platform !== 'realstream')) {
             const connId = connection.id
@@ -1017,10 +1095,10 @@ export function createReconciler(fastify) {
                     chainGuardSkipped = true
                     continue
                 }
-                // A client-side Stremio writer takes priority; without one the server driver
-                // writes Stremio itself (it holds the authKey), so an API-driven enforce —
-                // e.g. an AIOMetadata "sync to all" push — can never silently skip Stremio.
+                // Stremio is one target among enabled connections, never a privileged axis:
+                // an explicit writer is honored when given, otherwise it writes like any platform.
                 if (connection.platform === 'stremio' && !isHydraOutbound(connection) && stremioWriter) {
+                    if (canon.length === 0) continue
                     if (opts.canWrite && !await opts.canWrite()) { chainGuardSkipped = true; continue }
                     try {
                         await stremioWriter(connection)
@@ -1028,7 +1106,7 @@ export function createReconciler(fastify) {
                         if (err?.code === 'contested_by_other_writer') {
                             conflictHolds[connId] = err.conflict
                             chainGuardSkipped = true
-                            break
+                            continue
                         }
                         throw err
                     }
@@ -1036,8 +1114,9 @@ export function createReconciler(fastify) {
                     if (canon.length === 0) continue
                     const driver = await loadDriver(connection.platform, connection.credentials || {}, connection)
                     if (!driver) continue
+                    const pruneState = opts.pruneUnmanagedLive ? { liveCount: 0, pruned: [] } : null
                     const outcome = await writePlatformAddons(driver, connection, effective, 'enforce', async (list) => {
-                        const merged = await reconcileForeignChains(driver, connection, list, requiredUrls, opts.foreignChainUrls, excludedUrls, managedChains, opts.preserveUrls, opts.observeLive, opts.preserveLiveChain, opts.liveBase === true)
+                        const merged = await reconcileForeignChains(driver, connection, list, requiredUrls, opts.foreignChainUrls, excludedUrls, managedChains, opts.preserveUrls, opts.observeLive, opts.preserveLiveChain, pruneState, opts.platformRead, opts.liveBase === true)
                         if (merged?.conflict) {
                             conflictHolds[connId] = merged.conflict
                             return { skip: true, reason: 'contested_by_other_writer' }
@@ -1072,12 +1151,12 @@ export function createReconciler(fastify) {
                         })
                         if (opts.canWrite && !await opts.canWrite()) return { skip: true, reason: 'Rule was paused or removed.' }
                         return { list: finalList }
-                    }, opts.workerFence)
+                    }, opts.workerFence, opts.platformRead)
                     if (outcome && outcome.skipped) {
                         chainGuardSkipped = true
-                        if (conflictHolds[connId]) break
                         continue
                     }
+                    if (pruneState) pruneStates.set(connId, pruneState)
                 }
                 recordSuccess(healthOwner(connection), accountId, connId)
                 synced.push(connection.platform)
@@ -1089,8 +1168,23 @@ export function createReconciler(fastify) {
             }
         }
 
+        // Shrink the shared snapshot only when EVERY targeted connection proved the
+        // removal with a non-empty live read: a target that was skipped, failed or
+        // read empty leaves the row in place. A row still live (or excluded) on any
+        // target is never in every removed set, so it survives too.
+        let prunedUrls = []
+        if (opts.pruneUnmanagedLive && pruneStates.size > 0) {
+            const targetIds = (connections || []).filter(c => c.enabled && c.platform !== 'realstream').map(c => c.id)
+            const states = targetIds.map(id => pruneStates.get(id))
+            if (states.length > 0 && states.every(s => s && s.liveCount > 0)) {
+                let common = new Set(states[0].pruned)
+                for (const s of states.slice(1)) common = new Set([...common].filter(u => s.pruned.includes(u)))
+                prunedUrls = [...common]
+            }
+        }
+
         trace('reconciler', 'enforceAccount.complete', { accountId, synced, timing: Date.now() - start })
-        return { synced, syncedIds, connectionStates: getConnectionStates(accountId, ownerOf(connections)), chainGuardSkipped, recoveredAddons, conflictHolds }
+        return { synced, syncedIds, connectionStates: getConnectionStates(accountId, ownerOf(connections)), chainGuardSkipped, recoveredAddons, conflictHolds, ...(opts.pruneUnmanagedLive ? { prunedUrls } : {}) }
     }
 
     // Nuvio instances that reject the optional plugins table; skip after the first 401
@@ -1157,7 +1251,7 @@ export function createReconciler(fastify) {
     // collection via the same driver/read machinery as reconcileAccount, without
     // writing. A connection in backoff is skipped, never fought. Read errors surface as
     // skipped entries with no recordFailure — the audit observes, it does not punish.
-    const auditConnections = async (accountId, connections) => {
+    const auditConnections = async (accountId, connections, opts = {}) => {
         const results = []
         for (const connection of (connections || []).filter(c => c.enabled && c.platform !== 'realstream')) {
             const connId = connection.id
@@ -1171,7 +1265,7 @@ export function createReconciler(fastify) {
                     results.push({ connectionId: connId, platform: connection.platform, skipped: 'no-driver' })
                     continue
                 }
-                const addons = await readPlatformAddons(driver, connection)
+                const addons = await readPlatformAddons(driver, connection, opts.platformRead)
                 results.push({ connectionId: connId, platform: connection.platform, addons: Array.isArray(addons) ? addons : [] })
             } catch (err) {
                 trace('reconciler', 'audit-connection-error', { accountId, connectionId: connId, error: err?.message || String(err) })
@@ -1269,9 +1363,29 @@ export function createReconciler(fastify) {
         return cleared
     }
 
+    // Live-read fallback for Hydra inbound reads: cold start has no canonical row,
+    // so read the first enabled native connection. Null lets the caller fall through.
+    const readAccountAddons = async (accountId, syncUser, opts = {}) => {
+        const connections = await resolveConnections(accountId, syncUser, opts.readCache || null)
+        const targets = (connections || []).filter(c => c.enabled && c.platform !== 'realstream' && c.platform !== 'stremio')
+        for (const connection of targets) {
+            try {
+                const driver = await loadDriver(connection.platform, connection.credentials || {}, connection)
+                if (!driver) continue
+                const addons = await readPlatformAddons(driver, connection, opts.platformRead)
+                if (Array.isArray(addons)) return { platform: connection.platform, connectionId: connection.id, addons }
+            } catch (err) {
+                if (isStateRefusal(err)) throw err
+                fastify.log.warn({ category: 'Reconciler' }, `[${accountId}] ${connection.platform} read for Hydra failed: ${err.message}`)
+            }
+        }
+        return null
+    }
+
     return {
         reconcileAccount,
         enforceAccount,
+        readAccountAddons,
         reconcilePlugins,
         auditConnections,
         resolveConnections,

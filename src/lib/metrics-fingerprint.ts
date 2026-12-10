@@ -19,6 +19,7 @@ export interface FingerprintItem {
     overallTimeWatched?: number
     backfill?: boolean
     importedSavedState?: boolean
+    marked?: boolean
     duration?: number
     mediaServer?: boolean
     mediaPlayed?: boolean
@@ -93,6 +94,7 @@ export function hashMetricsWorkerItem(item: FingerprintItem): number {
     h = mixField(h, item.overallTimeWatched)
     h = mixField(h, item.backfill)
     h = mixField(h, item.importedSavedState)
+    if (item.marked) h = mixField(h, true)
     h = mixField(h, item.duration)
     h = mixField(h, item.mediaServer)
     h = mixField(h, item.mediaPlayed)
@@ -135,15 +137,6 @@ export interface IsolatedItemsFingerprintMemo {
     (sources: ReadonlyArray<object>, mapped: ReadonlyArray<FingerprintItem>, canonical: unknown, periodStart: number | null | undefined): string
 }
 
-/**
- * Memo with its own private cache. Every cache entry is produced by one hash
- * contract (one itemHashOf over one mapped representation), so a second caller
- * with a different representation can never poison another caller's entries.
- */
-export function createIsolatedItemsFingerprintMemo(itemHashOf: (item: FingerprintItem) => number = hashMetricsWorkerItem): IsolatedItemsFingerprintMemo {
-    const cache = new WeakMap<object, ItemHashMemo>()
-    return (sources, mapped, canonical, periodStart) => itemsFingerprintBody(sources, mapped, canonical, periodStart, cache, itemHashOf)
-}
 
 function itemsFingerprintBody(
     sources: ReadonlyArray<object>,

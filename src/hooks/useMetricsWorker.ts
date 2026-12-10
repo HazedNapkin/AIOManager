@@ -14,7 +14,7 @@ import { getActiveWorkspaceId, subscribeWorkspaceChanges } from '@/lib/workspace
 /** The only row fields the metrics worker reads or the page renders from its results. */
 export type MetricsWorkerItem = Pick<ActivityItem,
     'id' | 'name' | 'type' | 'timestamp' | 'watched' | 'overallTimeWatched' | 'accountId' | 'accountName'
-    | 'progress' | 'itemId' | 'poster' | 'season' | 'episode' | 'backfill' | 'importedSavedState' | 'duration'
+    | 'progress' | 'itemId' | 'poster' | 'season' | 'episode' | 'backfill' | 'importedSavedState' | 'duration' | 'marked'
 > & { counterKey: string; mediaServer: boolean; mediaPlayed: boolean; mediaPositionMs: number }
 
 export function toMetricsWorkerItem(item: ActivityItem, canonical?: ReadonlyMap<string, string | undefined>): MetricsWorkerItem {
@@ -35,6 +35,7 @@ export function toMetricsWorkerItem(item: ActivityItem, canonical?: ReadonlyMap<
         episode: item.episode,
         backfill: item.backfill,
         importedSavedState: item.importedSavedState,
+        marked: item.marked && !item.mediaSources?.length ? true : undefined,
         duration: item.duration,
         counterKey: cumulativeWatchKey(item, canonical),
         mediaServer: !!item.mediaObservation,
@@ -437,13 +438,28 @@ export function metricsHistoryRows(history: ReadonlyArray<HistoryEntry>): Activi
     return sharedWatchRows(mapped.items)
 }
 
-let canonicalMemo: { accounts: ReadonlyArray<Account>; value: Map<string, string | undefined> } | null = null
+let canonicalMemo: { key: string; value: Map<string, string | undefined> } | null = null
+
+// Accounts republish during a sync but attribution only changes with ids or
+// connections, so a content key keeps this map stable across the churn.
+function canonicalContentKey(accounts: ReadonlyArray<Account>): string {
+    let key = ''
+    for (const account of accounts) {
+        key += account.id + '|' + (account.primaryConnectionId ?? '') + '|'
+        for (const connection of account.connections || []) {
+            key += connection.id + ':' + connection.platform + ':' + (connection.connectionType ?? '') + ';'
+        }
+        key += '\n'
+    }
+    return key
+}
 
 export function metricsCanonicalConnections(accounts: ReadonlyArray<Account>): Map<string, string | undefined> {
-    if (canonicalMemo?.accounts === accounts) return canonicalMemo.value
+    const key = canonicalContentKey(accounts)
+    if (canonicalMemo?.key === key) return canonicalMemo.value
     const value = canonicalStremioConnections(accounts)
     bindMetricsCacheInvalidation()
-    canonicalMemo = { accounts, value }
+    canonicalMemo = { key, value }
     return value
 }
 

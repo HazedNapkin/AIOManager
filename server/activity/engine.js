@@ -4,12 +4,14 @@ import { decrypt } from '../crypto.js'
 import { FALLBACK_KEYS } from '../keys.js'
 import { STREMIO_API } from '../config.js'
 import { enqueueProxyRequest } from '../proxy-queue.js'
+import { acquireMetaUpstream, META_QUEUE_WAIT_MS } from '../lib/meta-upstream.js'
 import { resilientFetch } from '../utils/api-resilience.js'
 import { trace } from '../utils/trace.js'
 import { createFailureBreaker } from './breaker.js'
 import { runBudgetedScan } from './cycle-runner.js'
 import { assertAccountActive, gateCode } from '../admin/account-state.js'
 import { isAccountTombstoned, withAccountWriteLock } from '../lib/account-tombstones.js'
+import { ACTIVITY_COUNT_EVENTS, ACTIVITY_COUNT_SNAPSHOTS, adjustActivityCount } from '../lib/activity-counts.js'
 
 function envBool(name, fallback = false) {
     const value = process.env[name]
@@ -39,6 +41,10 @@ const ACTIVITY_SCAN_CONCURRENCY = envInt('ACTIVITY_SCAN_CONCURRENCY', 4, 1)
 const ACTIVITY_BREAKER_THRESHOLD = envInt('ACTIVITY_BREAKER_THRESHOLD', 2, 1)
 const ACTIVITY_BREAKER_BASE_MS = envInt('ACTIVITY_BREAKER_BASE_MS', 5 * 60 * 1000, 0)
 const ACTIVITY_BREAKER_MAX_MS = envInt('ACTIVITY_BREAKER_MAX_MS', 60 * 60 * 1000, 0)
+// The DatastoreMeta pre-check is a hint: any doubt (first scan, invalid rows,
+// backstop interval) falls back to the full library pull.
+const ACTIVITY_META_PRECHECK = envBool('ACTIVITY_META_PRECHECK', true)
+const ACTIVITY_META_FULL_PULL_INTERVAL_MS = envInt('ACTIVITY_META_FULL_PULL_INTERVAL_MS', 10 * 60 * 1000, 60 * 1000)
 
 const EVENT_COLUMNS = [
     'id', 'sync_user', 'account_id', 'account_name', 'item_id', 'unique_item_id', 'item_name', 'item_type',
@@ -55,6 +61,10 @@ const SNAPSHOT_COLUMNS = [
 // time_watched rides along with writes the compared columns already trigger; it never causes one.
 const SNAPSHOT_COMPARE_COLUMNS = SNAPSHOT_COLUMNS.filter(col => !['sync_user', 'account_id', 'item_id', 'mtime', 'time_watched'].includes(col))
 
+// The diff only ever reads these; sync_user/account_id are the WHERE keys, so
+// they are not fetched for every library row.
+const SNAPSHOT_READ_COLUMNS = SNAPSHOT_COLUMNS.filter(col => !['sync_user', 'account_id'].includes(col))
+
 let scanTimer = null
 let isStarted = false
 let isScanning = false
@@ -63,6 +73,9 @@ let nonStremioSkipWarned = false
 // Last finished cycle, in memory only, for the Dashboard.
 let lastCycle = null
 const accountStateHashes = new Map()
+// Last COMPLETE library meta fingerprint per account scope. In memory only, so a
+// restart simply forces one full pull before the pre-check can skip again.
+const accountMetaState = new Map()
 
 // Keep per-account fetch backoff across cycles until success or process restart.
 const fetchBreaker = createFailureBreaker({
@@ -99,7 +112,16 @@ export function breakerSummaryForOwner(syncUser) {
     return { entries: owned.length, inBackoff, longestBackoffMs: longestMs }
 }
 
-export const _fetchBreakerForTests = fetchBreaker
+// Local (gitignored) integration tests drive one account at a time and need the
+// in-memory caches to start empty between cases.
+export const _scanAccountForTests = scanAccount
+export const _batchUpsertSnapshotsForTests = batchUpsertSnapshots
+export const _accountMetaStateForTests = accountMetaState
+export function _resetActivityCachesForTests() {
+    accountStateHashes.clear()
+    accountMetaState.clear()
+    credentialCursor = null
+}
 
 function deterministicEventId(syncUser, accountId, itemId, eventType, eventTs, season, episode) {
     const bucket = Math.floor(Number(eventTs || Date.now()) / 60000)
@@ -125,6 +147,7 @@ function hashString(value) {
 
 function normalizeItem(raw) {
     const s = raw.state || {}
+    const videoId = typeof s.video_id === 'string' && s.video_id ? s.video_id : typeof raw.video_id === 'string' ? raw.video_id : null
     return {
         id: raw._id || raw.id || '',
         _id: raw._id || raw.id || '',
@@ -136,8 +159,8 @@ function normalizeItem(raw) {
         _mtime: raw._mtime || 0,
         _ctime: raw._ctime || 0,
         lastWatched: s.lastWatched || raw.lastWatched || null,
-        video_id: s.video_id || raw.video_id || null,
-        unique_id: s.video_id || raw.unique_id || null,
+        video_id: videoId,
+        unique_id: videoId || (typeof raw.unique_id === 'string' ? raw.unique_id : null),
         duration: Math.min(Number(s.duration ?? raw.duration ?? 0), Number.MAX_SAFE_INTEGER),
         progress: Math.min(Number(s.timeOffset ?? raw.progress ?? 0), Number.MAX_SAFE_INTEGER),
         watched: Number(s.flaggedWatched ?? s.watched ?? raw.watched ?? 0),
@@ -176,6 +199,10 @@ export function getSeasonEpisode(item) {
 
 function isSeriesItem(item) {
     return item.type === 'series' || item.type === 'anime' || item.type === 'episode'
+}
+
+function isAdvancedEpisodePointer(item) {
+    return item.progress === 1 && isSeriesItem(item)
 }
 
 export function isActuallyWatched(item) {
@@ -318,6 +345,132 @@ function setCachedLibraryHash(hashKey, libraryHash) {
     for (const [key] of oldest) accountStateHashes.delete(key)
 }
 
+// DatastoreMeta rows are [[itemId, mtimeMs], ...]. Same shape the proxy validates.
+function isValidMetaRows(rows) {
+    if (!Array.isArray(rows)) return false
+    const ids = new Set()
+    for (const row of rows) {
+        if (!Array.isArray(row) || row.length !== 2) return false
+        const [id, mtime] = row
+        if (typeof id !== 'string' || id.length === 0 || ids.has(id)) return false
+        if (!Number.isSafeInteger(mtime) || mtime < 0) return false
+        ids.add(id)
+    }
+    return true
+}
+
+// One digest covers ids, mtimes and count: a changed mtime on any item, an added
+// item or a removed item all change it.
+export function computeMetaSignature(rows) {
+    const lines = new Array(rows.length)
+    for (let i = 0; i < rows.length; i++) {
+        const [id, mtime] = rows[i]
+        lines[i] = `${id}\u0000${mtime}`
+    }
+    lines.sort()
+    return { digest: hashString(lines.join('\n')), count: rows.length }
+}
+
+function metaMtimeMs(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.trunc(value))
+    if (typeof value === 'string' && value) {
+        const asNumber = Number(value)
+        if (Number.isFinite(asNumber)) return Math.max(0, Math.trunc(asNumber))
+        const parsed = Date.parse(value)
+        if (Number.isFinite(parsed)) return Math.max(0, Math.trunc(parsed))
+    }
+    return 0
+}
+
+function libraryMetaSignature(library) {
+    return computeMetaSignature(library.map(item => [item.id || item._id || '', metaMtimeMs(item._mtime)]))
+}
+
+function getAccountMetaState(metaKey, credentialHash) {
+    const entry = accountMetaState.get(metaKey)
+    if (!entry) return null
+    if (entry.credentialHash !== credentialHash) {
+        accountMetaState.delete(metaKey)
+        return null
+    }
+    return entry
+}
+
+function touchAccountMetaState(entry) {
+    entry.ts = Date.now()
+}
+
+function setAccountMetaState(metaKey, signature, credentialHash) {
+    accountMetaState.set(metaKey, { ...signature, credentialHash, lastFullPullAt: Date.now(), ts: Date.now() })
+    if (accountMetaState.size <= ACTIVITY_HASH_CACHE_MAX) return
+    const overflow = accountMetaState.size - ACTIVITY_HASH_CACHE_MAX
+    const oldest = [...accountMetaState.entries()]
+        .sort((a, b) => a[1].ts - b[1].ts)
+        .slice(0, overflow)
+    for (const [key] of oldest) accountMetaState.delete(key)
+}
+
+// Unlink, tombstone and credential rotation make a stored fingerprint unsafe to
+// reuse. Account scopes are `accountId` or `accountId::connectionId`.
+export function invalidateAccountMetaState(syncUser, accountIds) {
+    if (!syncUser) return 0
+    const ids = [...new Set(accountIds || [])].filter(Boolean).map(String)
+    if (ids.length === 0) return 0
+    const prefix = `${syncUser}:`
+    let removed = 0
+    for (const key of accountMetaState.keys()) {
+        if (!key.startsWith(prefix)) continue
+        const scope = key.slice(prefix.length)
+        if (!ids.some(id => scope === id || scope.startsWith(`${id}::`))) continue
+        accountMetaState.delete(key)
+        removed++
+    }
+    return removed
+}
+
+async function fetchLibraryMeta(syncUser, authKey, deadline = 0, log = null) {
+    if (deadline && Date.now() >= deadline) return null
+    const accountIdHint = authKey ? authKey.substring(0, 4) + '***' : 'empty'
+    // DatastoreMeta is lightweight, so it shares the bounded concurrent meta pool
+    // instead of the serial 200 ms per-origin queue a full library pull needs.
+    const release = await acquireMetaUpstream(String(syncUser || ''), AbortSignal.timeout(META_QUEUE_WAIT_MS))
+    if (!release) {
+        if (log) log.warn({ category: 'Activity' }, `Library meta queue busy for ${accountIdHint}`)
+        return null
+    }
+    try {
+        const remainingBudget = deadline ? Math.max(1000, deadline - Date.now()) : ACTIVITY_FETCH_TIMEOUT_MS
+        const timeoutMs = Math.min(ACTIVITY_FETCH_TIMEOUT_MS, remainingBudget)
+        const res = await resilientFetch(`${STREMIO_API}/datastoreMeta`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: 'DatastoreMeta', authKey, collection: 'libraryItem' }),
+            idempotent: true,
+            retries: 0,
+            timeout: timeoutMs
+        })
+        if (!res.ok) {
+            if (log) log.warn({ category: 'Activity' }, `Library meta fetch failed for ${accountIdHint}: HTTP ${res.status}`)
+            return null
+        }
+        const json = await res.json()
+        if (json?.error) {
+            if (log) log.warn({ category: 'Activity' }, `Library meta fetch error for ${accountIdHint}: ${JSON.stringify(json.error).substring(0, 200)}`)
+            return null
+        }
+        if (!isValidMetaRows(json?.result)) {
+            if (log) log.warn({ category: 'Activity' }, `Library meta fetch returned invalid rows for ${accountIdHint}`)
+            return null
+        }
+        return json.result
+    } catch (e) {
+        if (log) log.warn({ category: 'Activity' }, `Library meta fetch exception for ${accountIdHint}: ${e.message}`)
+        return null
+    } finally {
+        release()
+    }
+}
+
 async function fetchLibrary(authKey, deadline = 0, log = null) {
     if (deadline && Date.now() >= deadline) return null
     const accountIdHint = authKey ? authKey.substring(0, 4) + '***' : 'empty'
@@ -356,7 +509,15 @@ async function fetchLibrary(authKey, deadline = 0, log = null) {
             if (log) log.warn({ category: 'Activity' }, `Library fetch for ${accountIdHint} returned only entries without an id`)
             return null
         }
-        const library = usable.map(normalizeItem)
+        const newest = new Map()
+        for (const raw of usable) {
+            const id = raw._id || raw.id
+            const parsed = typeof raw._mtime === 'string' ? Date.parse(raw._mtime) : NaN
+            const modifiedAt = Number.isFinite(parsed) ? parsed : -Infinity
+            const prior = newest.get(id)
+            if (!prior || modifiedAt > prior.modifiedAt) newest.set(id, { raw, modifiedAt })
+        }
+        const library = Array.from(newest.values(), ({ raw }) => normalizeItem(raw))
         if (usable.length < items.length) library.skippedRows = items.length - usable.length
         return library
     } catch (e) {
@@ -367,7 +528,7 @@ async function fetchLibrary(authKey, deadline = 0, log = null) {
 
 async function getSnapshot(syncUser, accountId) {
     return db.query(
-        'SELECT * FROM activity_snapshots WHERE sync_user = $1 AND account_id = $2',
+        `SELECT ${SNAPSHOT_READ_COLUMNS.join(',')} FROM activity_snapshots WHERE sync_user = $1 AND account_id = $2`,
         [syncUser, accountId]
     )
 }
@@ -423,14 +584,14 @@ function buildSnapshot(syncUser, accountId, itemId, item, mtime) {
         progress: item.progress || 0,
         watched: item.watched || 0,
         times_watched: item.timesWatched || 0,
-        is_in_progress: item.inProgress ? 1 : 0,
+        is_in_progress: item.inProgress && !isAdvancedEpisodePointer(item) ? 1 : 0,
         overall_time_watched: item.overallTimeWatched || 0,
         mtime,
         time_watched: item.timeWatched || 0,
     }
 }
 
-function buildEvent(syncUser, accountId, accountName, item, eventType, eventTs = null) {
+function buildEvent(syncUser, accountId, accountName, item, eventType, eventTs = null, marked) {
     const se = getSeasonEpisode(item)
     const itemId = item.id || item._id || ''
     const uniqueId = item.unique_id || item.video_id || `${accountId}:${itemId}`
@@ -458,7 +619,7 @@ function buildEvent(syncUser, accountId, accountName, item, eventType, eventTs =
         times_watched: item.timesWatched || 0,
         is_in_progress: item.inProgress ? 1 : 0,
         overall_time_watched: item.overallTimeWatched || 0,
-        metadata: null,
+        metadata: marked === undefined ? null : JSON.stringify({ marked }),
     }
 }
 
@@ -483,8 +644,8 @@ function snapshotToItem(itemId, snap, fallback = {}) {
 
 const WATCH_STATE_COLUMNS = ['video_id', 'season', 'episode', 'duration', 'progress', 'watched', 'times_watched', 'is_in_progress', 'overall_time_watched']
 
-export function hasWatchStateChange(item, snap) {
-    const current = buildSnapshot(snap.sync_user || '', snap.account_id || '', item.id || item._id || '', item, 0)
+export function hasWatchStateChange(item, snap, syncUser = '', accountId = '') {
+    const current = buildSnapshot(syncUser, accountId, item.id || item._id || '', item, 0)
     return WATCH_STATE_COLUMNS.some(column => valuesDiffer(column, snap[column], current[column]))
 }
 
@@ -496,10 +657,14 @@ export function hasWatchStateChange(item, snap) {
  * plays. A baseline without per-episode time cannot prove one. For a movie the watched flag
  * is its own state, so marking it watched still counts.
  */
-export function isPlaybackChange(item, snap, snapMtime = 0) {
-    const current = buildSnapshot(snap.sync_user || '', snap.account_id || '', item.id || item._id || '', item, 0)
+export function isPlaybackChange(item, snap, snapMtime = 0, syncUser = '', accountId = '') {
+    if (isAdvancedEpisodePointer(item)) return false
+    const current = buildSnapshot(syncUser, accountId, item.id || item._id || '', item, 0)
     const sameEpisode = !['video_id', 'season', 'episode'].some(column => valuesDiffer(column, snap[column], current[column]))
     if (!sameEpisode || !isSeriesItem(item)) return true
+    if (Number(snap.progress) === 1 && current.progress === 0) {
+        return snap.time_watched != null && asNumber(current.time_watched) > asNumber(snap.time_watched)
+    }
     if (valuesDiffer('progress', snap.progress, current.progress)) return true
     if (snap.time_watched == null) return false
     // An outside mark already advances lastWatched, so after one this reduces to "time_watched grew".
@@ -509,7 +674,8 @@ export function isPlaybackChange(item, snap, snapMtime = 0) {
 export function shouldPreserveSnapshotEpisode(itemId, item, snap, mtime, snapMtime) {
     const itemType = item.type || snap.item_type || ''
     if (itemType !== 'series' && itemType !== 'anime' && itemType !== 'episode') return false
-    if (!snapMtime) return false
+    if (!snapMtime || Number(snap.progress) === 1) return false
+    if (!asNumber(snap.progress) && !asNumber(snap.time_watched)) return false
 
     const se = getSeasonEpisode(item)
     const currentSeason = se.season
@@ -545,16 +711,29 @@ async function batchInsertEvents(events, tx) {
     const runner = tx || db
     let written = 0
 
-    for (const group of chunked(uniqueEvents)) {
-        const placeholders = buildPlaceholders(group.length, EVENT_COLUMNS.length)
-        const params = group.flatMap(event => EVENT_COLUMNS.map(column => event[column]))
-        const verb = db.type === 'postgres' ? 'INSERT INTO' : 'INSERT OR IGNORE INTO'
-        const conflict = db.type === 'postgres' ? ' ON CONFLICT (id) DO NOTHING' : ''
-        const result = await runner.run(
-            `${verb} activity_events (${EVENT_COLUMNS.join(',')}) VALUES ${placeholders}${conflict}`,
-            params
-        )
-        written += Number(result?.changes || 0)
+    // Grouped per owner so the maintained total moves by the rows this owner actually
+    // inserted (ON CONFLICT DO NOTHING / INSERT OR IGNORE report them in `changes`).
+    const byOwner = new Map()
+    for (const event of uniqueEvents) {
+        if (!byOwner.has(event.sync_user)) byOwner.set(event.sync_user, [])
+        byOwner.get(event.sync_user).push(event)
+    }
+
+    for (const [owner, ownerEvents] of byOwner) {
+        let ownerWritten = 0
+        for (const group of chunked(ownerEvents)) {
+            const placeholders = buildPlaceholders(group.length, EVENT_COLUMNS.length)
+            const params = group.flatMap(event => EVENT_COLUMNS.map(column => event[column]))
+            const verb = db.type === 'postgres' ? 'INSERT INTO' : 'INSERT OR IGNORE INTO'
+            const conflict = db.type === 'postgres' ? ' ON CONFLICT (id) DO NOTHING' : ''
+            const result = await runner.run(
+                `${verb} activity_events (${EVENT_COLUMNS.join(',')}) VALUES ${placeholders}${conflict}`,
+                params
+            )
+            ownerWritten += Number(result?.changes || 0)
+        }
+        await adjustActivityCount(runner, owner, ACTIVITY_COUNT_EVENTS, ownerWritten)
+        written += ownerWritten
     }
 
     return written
@@ -565,22 +744,48 @@ async function batchUpsertSnapshots(snapshots, tx) {
     const uniqueSnapshots = Array.from(new Map(
         snapshots.map(snapshot => [`${snapshot.sync_user}:${snapshot.account_id}:${snapshot.item_id}`, snapshot])
     ).values())
-    const updateColumns = SNAPSHOT_COLUMNS
+    const updateColumnList = SNAPSHOT_COLUMNS
         .filter(column => !['sync_user', 'account_id', 'item_id'].includes(column))
+    const updateColumns = updateColumnList
         .map(column => `${column}=EXCLUDED.${column}`)
         .join(',')
+    // Equal rows are left alone (no tuple version, dead tuple or WAL): SQLite uses
+    // the null-safe IS NOT, PostgreSQL IS DISTINCT FROM.
+    const changedGuard = (db.type === 'postgres'
+        ? updateColumnList.map(column => `activity_snapshots.${column} IS DISTINCT FROM EXCLUDED.${column}`)
+        : updateColumnList.map(column => `activity_snapshots.${column} IS NOT EXCLUDED.${column}`)
+    ).join(' OR ')
     const runner = tx || db
     let written = 0
 
-    for (const group of chunked(uniqueSnapshots)) {
-        const placeholders = buildPlaceholders(group.length, SNAPSHOT_COLUMNS.length)
-        const params = group.flatMap(snapshot => SNAPSHOT_COLUMNS.map(column => snapshot[column]))
-        const result = await runner.run(
-            `INSERT INTO activity_snapshots (${SNAPSHOT_COLUMNS.join(',')}) VALUES ${placeholders}
-             ON CONFLICT (sync_user, account_id, item_id) DO UPDATE SET ${updateColumns}`,
-            params
-        )
-        written += Number(result?.changes || 0)
+    const byOwner = new Map()
+    for (const snapshot of uniqueSnapshots) {
+        if (!byOwner.has(snapshot.sync_user)) byOwner.set(snapshot.sync_user, [])
+        byOwner.get(snapshot.sync_user).push(snapshot)
+    }
+
+    for (const [owner, ownerSnapshots] of byOwner) {
+        let inserted = 0
+        for (const group of chunked(ownerSnapshots)) {
+            const placeholders = buildPlaceholders(group.length, SNAPSHOT_COLUMNS.length)
+            const params = group.flatMap(snapshot => SNAPSHOT_COLUMNS.map(column => snapshot[column]))
+            // Insert-only pass first: its `changes` is exactly the number of new rows
+            // (updates report nothing here), so the total never double-counts an upsert.
+            const insertOnly = await runner.run(
+                `INSERT INTO activity_snapshots (${SNAPSHOT_COLUMNS.join(',')}) VALUES ${placeholders}
+                 ON CONFLICT (sync_user, account_id, item_id) DO NOTHING`,
+                params
+            )
+            inserted += Number(insertOnly?.changes || 0)
+            const result = await runner.run(
+                `INSERT INTO activity_snapshots (${SNAPSHOT_COLUMNS.join(',')}) VALUES ${placeholders}
+                 ON CONFLICT (sync_user, account_id, item_id) DO UPDATE SET ${updateColumns}
+                 WHERE ${changedGuard}`,
+                params
+            )
+            written += Number(insertOnly?.changes || 0) + Number(result?.changes || 0)
+        }
+        await adjustActivityCount(runner, owner, ACTIVITY_COUNT_SNAPSHOTS, inserted)
     }
 
     return written
@@ -601,14 +806,17 @@ async function deleteSnapshots(keys, tx) {
     let deleted = 0
     for (const group of groups.values()) {
         const itemIds = Array.from(new Set(group.itemIds))
+        let groupDeleted = 0
         for (const chunk of chunked(itemIds)) {
             const placeholders = chunk.map((_, idx) => `$${idx + 3}`).join(',')
             const result = await runner.run(
                 `DELETE FROM activity_snapshots WHERE sync_user = $1 AND account_id = $2 AND item_id IN (${placeholders})`,
                 [group.syncUser, group.accountId, ...chunk]
             )
-            deleted += Number(result?.changes || 0)
+            groupDeleted += Number(result?.changes || 0)
         }
+        await adjustActivityCount(runner, group.syncUser, ACTIVITY_COUNT_SNAPSHOTS, -groupDeleted)
+        deleted += groupDeleted
     }
     return deleted
 }
@@ -648,6 +856,24 @@ async function scanAccount(syncUser, accountId, accountName, authKey, limits, lo
         }
         throw stateErr
     }
+    const scopeAccountId = scanScopeAccountId(accountId, connectionId)
+    const hashKey = `${syncUser}:${scopeAccountId}`
+
+    // DatastoreMeta is a compact [id, mtime] array: match it to skip the pull, the
+    // parse and the diff. First scan, invalid meta or the backstop falls through.
+    // The fingerprint is bound to the credential: a rotated token invalidates it.
+    const credentialHash = hashString(authKey || '')
+    const metaState = getAccountMetaState(hashKey, credentialHash)
+    const backstopDue = !metaState || (Date.now() - metaState.lastFullPullAt) >= ACTIVITY_META_FULL_PULL_INTERVAL_MS
+    if (ACTIVITY_META_PRECHECK && !backstopDue) {
+        const metaRows = await fetchLibraryMeta(syncUser, authKey, limits.deadline, log)
+        if (metaRows && computeMetaSignature(metaRows).digest === metaState.digest) {
+            touchAccountMetaState(metaState)
+            trace('activity', 'scanAccount.complete', { accountId, connectionId, libraryItems: metaState.count, skipped: true, reason: 'meta-match', timing: Date.now() - scanStart })
+            return { eventsWritten: 0, snapshotWrites: 0, snapshotDeletes: 0, skippedByHash: true, skippedByMeta: true, complete: true }
+        }
+    }
+
     const library = await fetchLibrary(authKey, limits.deadline, log)
     if (!library || !Array.isArray(library)) {
         // An empty response after the deadline is a budget cut, not a fetch failure.
@@ -656,10 +882,9 @@ async function scanAccount(syncUser, accountId, accountName, authKey, limits, lo
         return { eventsWritten: 0, snapshotWrites: 0, snapshotDeletes: 0, skippedByHash: false, complete: !deadlineCut, failed: !deadlineCut }
     }
 
-    const scopeAccountId = scanScopeAccountId(accountId, connectionId)
-    const hashKey = `${syncUser}:${scopeAccountId}`
     const libraryHash = computeLibraryHash(library)
     if (getCachedLibraryHash(hashKey) === libraryHash) {
+        if (!library.skippedRows) setAccountMetaState(hashKey, libraryMetaSignature(library), credentialHash)
         trace('activity', 'scanAccount.complete', { accountId, connectionId, libraryItems: library.length, skipped: true, reason: 'hash-match', timing: Date.now() - scanStart })
         return { eventsWritten: 0, snapshotWrites: 0, snapshotDeletes: 0, skippedByHash: true, complete: !library.skippedRows }
     }
@@ -726,7 +951,7 @@ async function scanAccount(syncUser, accountId, accountName, authKey, limits, lo
 
         if (!snap) {
             const isSeries = isSeriesItem(item)
-            if (!isSeries || item.video_id) {
+            if (!isAdvancedEpisodePointer(item) && (!isSeries || item.video_id)) {
                 const eventTs = firstWatchTime(item, mtime)
                 if (!enqueueEvent(buildEvent(syncUser, scopeAccountId, accountName, item, 'first_watch', eventTs))) break
             }
@@ -740,9 +965,15 @@ async function scanAccount(syncUser, accountId, accountName, authKey, limits, lo
         }
 
         let snapshotMtime = mtime
-        if (mtime > snapMtime && hasWatchStateChange({ ...item, video_id: videoId }, snap)) {
-            if (isPlaybackChange({ ...item, video_id: videoId }, snap, snapMtime)) {
-                if (!enqueueEvent(buildEvent(syncUser, scopeAccountId, accountName, item, 'watch_progress', mtime))) break
+        if (mtime > snapMtime && hasWatchStateChange({ ...item, video_id: videoId }, snap, syncUser, scopeAccountId)) {
+            if (isPlaybackChange({ ...item, video_id: videoId }, snap, snapMtime, syncUser, scopeAccountId)) {
+                let marked
+                if (item.type === 'movie' && snap.time_watched != null && snap.overall_time_watched != null) {
+                    const played = asNumber(item.timeWatched) > asNumber(snap.time_watched)
+                        || asNumber(item.overallTimeWatched) > asNumber(snap.overall_time_watched)
+                    marked = !played && (asNumber(item.watched) > 0 || asNumber(item.timesWatched) > 0)
+                }
+                if (!enqueueEvent(buildEvent(syncUser, scopeAccountId, accountName, item, 'watch_progress', mtime, marked))) break
             } else {
                 // Not a play: keep the last real watch time so a later episode change does
                 // not preserve this write as a watch.
@@ -759,6 +990,17 @@ async function scanAccount(syncUser, accountId, accountName, authKey, limits, lo
         }
     }
 
+    // Nothing to persist: skip the write lock and transaction entirely so an idle
+    // account never takes the advisory lock an Autopilot edit may want.
+    if (events.length === 0 && snapshots.length === 0 && snapshotsToDelete.length === 0) {
+        if (complete) {
+            setCachedLibraryHash(hashKey, libraryHash)
+            setAccountMetaState(hashKey, libraryMetaSignature(library), credentialHash)
+        }
+        trace('activity', 'scanAccount.complete', { accountId, connectionId, libraryItems: library.length, eventsWritten: 0, snapshotWrites: 0, snapshotDeletes: 0, complete, reason: 'no-writes', timing: Date.now() - scanStart })
+        return { eventsWritten: 0, snapshotWrites: 0, snapshotDeletes: 0, skippedByHash: false, complete }
+    }
+
     const written = await withAccountWriteLock(syncUser, [accountId], (conn) => conn.tx(async (tx) => {
         if (await accountGone(tx, syncUser, accountId)) return null
         const ew = await batchInsertEvents(events, tx)
@@ -772,7 +1014,10 @@ async function scanAccount(syncUser, accountId, accountName, authKey, limits, lo
     }
     const [eventsWritten, snapshotWrites, snapshotDeletes] = written
 
-    if (complete) setCachedLibraryHash(hashKey, libraryHash)
+    if (complete) {
+        setCachedLibraryHash(hashKey, libraryHash)
+        setAccountMetaState(hashKey, libraryMetaSignature(library), credentialHash)
+    }
 
     trace('activity', 'scanAccount.complete', { accountId, connectionId, libraryItems: library.length, eventsWritten, snapshotWrites, snapshotDeletes, complete, timing: Date.now() - scanStart })
     return { eventsWritten, snapshotWrites, snapshotDeletes, skippedByHash: false, complete }
@@ -798,6 +1043,7 @@ async function runActivityCycle(fastify) {
         skipped: false,
         accountsScanned: 0,
         accountsSkippedByHash: 0,
+        accountsSkippedByMeta: 0,
         accountsSkippedByBreaker: 0,
         eventsWritten: 0,
         snapshotWrites: 0,
@@ -852,7 +1098,8 @@ async function runActivityCycle(fastify) {
                     const breakerKey = JSON.stringify([cred.sync_user, cred.account_id, cred.connection_id ?? null])
                     if (result.failed) fetchBreaker.recordFailure(breakerKey)
                     else if (result.failed !== false) fetchBreaker.recordSuccess(breakerKey)
-                    if (result.skippedByHash) summary.accountsSkippedByHash++
+                    if (result.skippedByMeta) summary.accountsSkippedByMeta++
+                    else if (result.skippedByHash) summary.accountsSkippedByHash++
                     return result
                 } catch (err) {
                     // Only platform fetch failures affect the breaker.
@@ -870,7 +1117,7 @@ async function runActivityCycle(fastify) {
 
         fastify.log.info(
             { category: 'Activity' },
-            `Activity scan complete: ${summary.accountsScanned} accounts scanned (${summary.accountsSkippedByHash} hash-skipped, ${summary.accountsSkippedByBreaker} breaker-skipped), ${summary.eventsWritten} events, ${summary.snapshotWrites} snapshot writes, ${summary.snapshotDeletes} snapshot deletes in ${Date.now() - startTime}ms${summary.budgetExhausted ? ' (budget exhausted)' : ''}`
+            `Activity scan complete: ${summary.accountsScanned} accounts scanned (${summary.accountsSkippedByHash} hash-skipped, ${summary.accountsSkippedByMeta} meta-skipped, ${summary.accountsSkippedByBreaker} breaker-skipped), ${summary.eventsWritten} events, ${summary.snapshotWrites} snapshot writes, ${summary.snapshotDeletes} snapshot deletes in ${Date.now() - startTime}ms${summary.budgetExhausted ? ' (budget exhausted)' : ''}`
         )
         trace('activity', 'runActivityCycle.complete', { accountsScanned: summary.accountsScanned, accountsSkippedByHash: summary.accountsSkippedByHash, accountsSkippedByBreaker: summary.accountsSkippedByBreaker, eventsWritten: summary.eventsWritten, snapshotWrites: summary.snapshotWrites, snapshotDeletes: summary.snapshotDeletes, budgetExhausted: summary.budgetExhausted, timing: Date.now() - cycleStart })
 
@@ -932,6 +1179,9 @@ export function createActivityEngine(fastify) {
         },
         isEnabled() {
             return ACTIVITY_ENGINE_ENABLED
+        },
+        invalidateMetaState(syncUser, accountIds) {
+            return invalidateAccountMetaState(syncUser, accountIds)
         },
         getStatus() {
             return { enabled: ACTIVITY_ENGINE_ENABLED, running: isScanning, started: isStarted, lastCycle: lastCycle ? { ...lastCycle } : null, breakerEntries: fetchBreaker.size() }

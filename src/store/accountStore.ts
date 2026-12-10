@@ -67,20 +67,22 @@ export const protectAccountsForWrite = (accounts: Account[]): Account[] => {
 }
 
 // Recheck ownership when the deferred write actually runs.
-export const persistAccounts = (accounts: Account[], ownership?: { current: () => boolean }) => {
+export const persistAccounts = (accounts: Account[], options?: { current?: () => boolean; immediate?: boolean }) => {
     const workspace = getActiveWorkspaceId()
     // Local edits remain durable if an unrelated pull starts and fails. Imports
     // pass their stricter generation fence; all writes stay workspace-scoped.
-    const current = ownership?.current ?? (() => getActiveWorkspaceId() === workspace)
+    const current = options?.current ?? (() => getActiveWorkspaceId() === workspace)
     if (accountPersist.timer) clearTimeout(accountPersist.timer)
-    accountPersist.timer = setTimeout(async () => {
+    const enqueue = () => {
         accountPersist.timer = null
         if (!current()) return
         accountPersist.queue = accountPersist.queue.then(async () => {
             if (!current()) return
             await localforage.setItem(STORAGE_KEY, protectAccountsForWrite(accounts))
         }).catch(e => { if (import.meta.env.DEV) console.error('[persistAccounts] Failed to save accounts:', e) })
-    }, 300)
+    }
+    if (options?.immediate) enqueue()
+    else accountPersist.timer = setTimeout(enqueue, 300)
 }
 
 // Deletion intent reaches disk before the list. If a tab closes between writes,
@@ -96,6 +98,45 @@ export async function persistAccountMembership(accounts: Account[], membership: 
     })
     accountPersist.queue = write.catch(() => {})
     await write
+}
+
+export async function applyVerifiedCloudAccountNote(args: {
+    accounts: Account[]
+    id: string
+    before: string | undefined
+    note: string
+    ownership: SyncOwnership
+}): Promise<boolean> {
+    const { accounts, id, before, note, ownership } = args
+    const releases: Array<() => void> = []
+    try {
+        for (const key of [ACCOUNT_MEMBERSHIP_MUTEX, ...accounts.map(account => account.id)]) {
+            const release = tryAcquireSyncMutex(key)
+            if (!release) return false
+            releases.push(release)
+        }
+        const write = accountPersist.queue.then(async () => {
+            ownership.assert()
+            if (accountPersist.timer !== null || accounts !== useAccountStore.getState().accounts) return false
+            const account = getAccountById(accounts, id)
+            if (!account || account.note !== before) return false
+            const updated = accounts.map(row => row === account ? { ...row, note } : row)
+            const previousDisk = await localforage.getItem<Account[]>(STORAGE_KEY)
+            ownership.assert()
+            if (accounts !== useAccountStore.getState().accounts) return false
+            if (previousDisk?.length) await localforage.setItem(BACKUP_KEY, previousDisk)
+            ownership.assert()
+            await localforage.setItem(STORAGE_KEY, protectAccountsForWrite(updated))
+            ownership.assert()
+            if (accounts !== useAccountStore.getState().accounts) return false
+            useAccountStore.setState({ accounts: updated })
+            return true
+        })
+        accountPersist.queue = write.then(() => {}, () => {})
+        return await write
+    } finally {
+        releases.forEach(release => release())
+    }
 }
 
 // Flush a pending debounced account persist now instead of waiting out the 300 ms
@@ -392,6 +433,12 @@ export interface ReplaceTransportUrlResult {
       failedAccounts: string[]
 }
 
+export class StremioAuthKeyAlreadyAddedError extends Error {
+      constructor(accountName: string) {
+            super(`This account is already added as "${accountName}"`)
+      }
+}
+
 export interface AccountStore {
       accounts: Account[]
       deletedAccounts: Record<string, number>
@@ -403,7 +450,7 @@ export interface AccountStore {
 
       initialize: () => Promise<void>
       updateLatestVersions: (versions: Record<string, string>) => void
-      addAccountByAuthKey: (authKey: string, name: string, accentColor?: string, emoji?: string, avatar?: string) => Promise<void>
+      addAccountByAuthKey: (authKey: string, name: string, accentColor?: string, emoji?: string, avatar?: string, options?: { expectedStremioProfileId: string; assertCurrent?: () => void }) => Promise<void>
       addAccountByCredentials: (email: string, password: string, name: string, accentColor?: string, emoji?: string, avatar?: string, intent?: 'login' | 'signup') => Promise<void>
       addLocalAccount: (name: string, accentColor?: string, emoji?: string, avatar?: string) => Promise<string>
       removeAccount: (id: string) => Promise<void>
@@ -455,7 +502,6 @@ export interface AccountStore {
             },
             targetIndex?: number
       ) => Promise<void>
-      moveAccount: (id: string, direction: 'up' | 'down') => Promise<void>
       reorderAccounts: (newOrder: string[]) => Promise<void>
       bulkProtectAddons: (accountId: string, isProtected: boolean) => Promise<number>
       bulkProtectSelectedAddons: (accountId: string, transportUrls: string[], isProtected: boolean) => Promise<number>
@@ -658,7 +704,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
             updateLatestVersionsCoordinator(versions)
       },
 
-      addAccountByAuthKey: async (authKey: string, name: string, accentColor?: string, emoji?: string, avatar?: string) => {
+      addAccountByAuthKey: async (authKey, name, accentColor, emoji, avatar, options) => {
             const ownership = captureSyncOwnership()
             const opId = '__add_account__'
             set({ loadingAccounts: new Set([...get().loadingAccounts, opId]), error: null })
@@ -667,8 +713,13 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
             try {
                   const { stremioClient } = await import('@/api/stremio-client')
 
+                  const verifiedProfile = options ? await stremioClient.getUser(authKey) : null
+                  if (options) ownership.assert()
+                  if (options && (!options.expectedStremioProfileId || verifiedProfile?._id !== options.expectedStremioProfileId)) {
+                        throw new Error('This auth key belongs to a different Stremio profile.')
+                  }
                   const [user, addons] = await Promise.all([
-                        stremioClient.getUser(authKey).catch(() => null),
+                        verifiedProfile ?? stremioClient.getUser(authKey).catch(() => null),
                         getAddons(authKey, 'Account Import')
                   ])
 
@@ -699,7 +750,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
                         return null
                   })()
                   if (existingAccount) {
-                        throw new Error(`This account is already added as "${existingAccount.name}"`)
+                        throw new StremioAuthKeyAlreadyAddedError(existingAccount.name)
                   }
 
                   const stremioConnectionId = safeUUID()
@@ -725,6 +776,10 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
                               status: 'active',
                               credentials: {
                                     authKey: await encrypt(authKey, getEncryptionKey()!),
+                                    ...(options ? {
+                                          userId: options.expectedStremioProfileId,
+                                          stremioProfileId: options.expectedStremioProfileId,
+                                    } : {}),
                               },
                               lastSync: Date.now(),
                               lastKnownAddonCount: normalizedAddons.length,
@@ -737,6 +792,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
                   const releaseMembership = await acquireSyncMutex(ACCOUNT_MEMBERSHIP_MUTEX)
                   try {
                         ownership.assert()
+                        options?.assertCurrent?.()
                         const accounts = [...get().accounts, account]
                         set({ accounts })
                         persistAccounts(accounts)
@@ -751,7 +807,7 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
                   trace('account', 'add.success', { accountId: account.id, method: 'auth-key', addonCount: normalizedAddons.length, timing: Date.now() - start })
             } catch (error) {
                   const message = error instanceof Error ? error.message : 'Failed to add account'
-                  set({ error: message })
+                  if (!options) set({ error: message })
                   trace('account', 'add.error', { method: 'auth-key', error: message, timing: Date.now() - start })
                   throw error
             } finally {
@@ -1190,16 +1246,21 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
       },
 
       updateAccountNote: async (accountId: string, note: string) => {
+            if (import.meta.env.DEV) performance.mark('hillclimb:account-note-enter')
             // Serialize with addon ops: without the mutex, an addon op that snapshotted this account
             // before its await would clobber this note on resume.
             const releaseMutex = await acquireSyncMutex(accountId)
             try {
-                  const accounts = get().accounts.map(acc =>
-                        acc.id === accountId ? { ...acc, note: note.trim() || undefined } : acc
+                  if (import.meta.env.DEV) performance.mark('hillclimb:account-mutex-acquired')
+                  const before = get().accounts
+                  const updatedNote = note.trim() || undefined
+                  const accounts = before.map(acc =>
+                        acc.id === accountId ? { ...acc, note: updatedNote } : acc
                   )
                   set({ accounts })
-                  persistAccounts(accounts)
-                  triggerSync()
+                  persistAccounts(accounts, { immediate: true })
+                  if (import.meta.env.DEV) performance.mark('hillclimb:account-publish-trigger')
+                  triggerSync({ id: accountId, before, after: accounts, note: updatedNote })
             } finally {
                   releaseMutex()
             }
@@ -1275,18 +1336,6 @@ export const useAccountStore = create<AccountStore>((set, get) => ({
             return replaceTransportUrl(oldUrl, newUrl, accountId, freshManifest, metadata)
       },
 
-      moveAccount: async (id: string, direction: 'up' | 'down') => {
-            const accounts = [...get().accounts]
-            const idx = accounts.findIndex((a) => a.id === id)
-            if (idx === -1) return
-            if (direction === 'up' && idx > 0)
-                  [accounts[idx], accounts[idx - 1]] = [accounts[idx - 1], accounts[idx]]
-            else if (direction === 'down' && idx < accounts.length - 1)
-                  [accounts[idx], accounts[idx + 1]] = [accounts[idx + 1], accounts[idx]]
-            set({ accounts })
-            persistAccounts(accounts)
-            triggerSync()
-      },
 
       reorderAccounts: async (newOrder: string[]) => {
             const accounts = newOrder

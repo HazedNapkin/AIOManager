@@ -3,12 +3,19 @@ import { maskContext, truncateUrl } from '../../utils/log-helpers.js'
 import { urlRef } from './url-ref.js'
 import { preserveLiveMembers } from '../one-active.js'
 
-export function createMerge({ fastify, stremioDriver, checkAddonHealthInternal, recordFailoverHistory, isSubstantial, fetchManifestRaw, siblingChainPlans = null, runtimeState = null }) {
-    const mergeAddons = (localAddons, remoteAddons, managedChain = []) => {
-        const remoteAddonMap = new Map((remoteAddons || []).map(a => [normalizeAddonUrl(a.transportUrl).toLowerCase(), a]));
-        const remoteIdMap = new Map((remoteAddons || []).filter(a => a.manifest?.id).map(a => [a.manifest.id, a]));
+export function createMerge({ fastify, stremioDriver, checkAddonHealthInternal, recordFailoverHistory, isSubstantial, fetchManifestRaw, siblingChainPlans = null, runtimeState = null, loadStremioExcludedUrls = null, loadExcludedUrls = null, cycleCache = null }) {
+    // retainedUrls: chain members owned by other rules of the account (sibling plans),
+    // preserved/contested URLs, and URLs deliberately excluded from Stremio by destination
+    // policy. They are legitimately absent from a live Stremio read and must never be pruned.
+    const mergeAddons = (localAddons, remoteAddons, managedChain = [], retainedUrls = []) => {
+        const liveRemote = remoteAddons || [];
+        const remoteAddonMap = new Map(liveRemote.map(a => [normalizeAddonUrl(a.transportUrl).toLowerCase(), a]));
+        const remoteIdMap = new Map(liveRemote.filter(a => a.manifest?.id).map(a => [a.manifest.id, a]));
         const processedRemoteNormUrls = new Set();
-        const managedChainSet = new Set(managedChain);
+        const managedChainSet = new Set((managedChain || []).map(u => normalizeAddonUrl(u).toLowerCase()));
+        const retainedSet = new Set((retainedUrls || []).map(u => normalizeAddonUrl(u).toLowerCase()));
+        // An empty live read cannot prove a removal: keep the stored list (never wipe on it).
+        const mayPruneLocalOnly = liveRemote.length > 0;
         const localNormUrlCounts = new Map();
         const localIdsInChain = new Set();
         for (const l of (localAddons || [])) {
@@ -63,12 +70,16 @@ export function createMerge({ fastify, stremioDriver, checkAddonHealthInternal, 
                     metadata: localAddon.metadata
                 });
                 processedRemoteNormUrls.add(normalizeAddonUrl(remoteAddon.transportUrl).toLowerCase());
-            } else {
+            } else if (!mayPruneLocalOnly || localAddon.flags?.enabled === false || managedChainSet.has(normLocal) || retainedSet.has(normLocal)) {
+                // Keep stored entries that are legitimately absent from Stremio: disabled
+                // addons (filtered out before Stremio writes, so never resurrected there),
+                // Autopilot-managed chain/sibling/preserved members, and destination-policy
+                // exclusions. Enabled unrelated addons removed from Stremio are dropped.
                 finalAddons.push(localAddon);
             }
         });
 
-        (remoteAddons || []).forEach(remoteAddon => {
+        liveRemote.forEach(remoteAddon => {
             const normRemote = normalizeAddonUrl(remoteAddon.transportUrl).toLowerCase()
             if (!processedRemoteNormUrls.has(normRemote)) {
                 if (isObsoleteGhost(remoteAddon)) {
@@ -86,12 +97,31 @@ export function createMerge({ fastify, stremioDriver, checkAddonHealthInternal, 
      * Sync to Stremio (Manager-Mirror Mode).
      * Behaves exactly like the Manager's toggle buttons.
      */
-    const buildReconciledList = async (authKey, chain, activeUrl, accountId, ruleId, storedAddonList = [], forceReinstall = false, ownerSyncUser = undefined) => {
-        const remoteAddons = await stremioDriver.readAddons(authKey)
+    const buildReconciledList = async (authKey, chain, activeUrl, accountId, ruleId, storedAddonList = [], forceReinstall = false, ownerSyncUser = undefined, connectionId = undefined) => {
+        const liveReadKey = `${accountId}\0${connectionId || ''}\0${authKey}`
+        let liveRead = cycleCache?.liveRead.get(liveReadKey)
+        if (!liveRead) {
+            liveRead = Promise.resolve().then(() => stremioDriver.readAddons(authKey))
+            if (cycleCache) {
+                cycleCache.liveRead.set(liveReadKey, liveRead)
+                liveRead.catch(() => cycleCache.liveRead.delete(liveReadKey))
+            }
+        }
+        const remoteAddons = await liveRead
+        // The platform-neutral loader takes a connection object; the legacy Stremio
+        // loader keeps its exact `(accountId, syncUser, authKey, connectionId)` signature.
+        const stremioExcluded = loadExcludedUrls
+            ? [...(await loadExcludedUrls(accountId, ownerSyncUser, { platform: 'stremio', id: connectionId, credentials: { authKey } }) || [])]
+            : loadStremioExcludedUrls
+                ? [...(await loadStremioExcludedUrls(accountId, ownerSyncUser, authKey, connectionId) || [])]
+                : []
 
         const plans = siblingChainPlans ? await siblingChainPlans(accountId, ruleId, chain, ownerSyncUser, null, storedAddonList) : []
         if (plans.readFailed) throw new Error('Sibling rule state could not be read safely. Enforcement will retry.')
         const preserved = plans.contestedUrls || []
+        // Other rules' chains are managed too: keep their stored members from being pruned
+        // as "unrelated" when the live read does not carry them yet.
+        const siblingManagedUrls = plans.flatMap(plan => [...(plan.urls || []), plan.target]).filter(Boolean)
         const held = runtimeState?.conflicts.getHold(ruleId)
         if (preserved.includes(normalizeAddonUrl(activeUrl))) {
             const code = held ? 'contested_by_other_writer' : 'chain_overlap'
@@ -104,9 +134,11 @@ export function createMerge({ fastify, stremioDriver, checkAddonHealthInternal, 
         const normalizedChainSet = new Set(normalizedChain);
         const normalizedActive = normalizeAddonUrl(activeUrl).toLowerCase();
 
+        // Canonical list is the authoritative base whenever it has content: the live
+        // read only verifies, repairs and prunes genuinely user-removed non-chain addons.
         const baseAddonList = (storedAddonList && storedAddonList.length > 0)
             ? [...storedAddonList]
-            : [...remoteAddons];
+            : [...remoteAddons]; // empty canonical: the live collection seeds the order
 
         // Indexes preserve first-match order; baseNormSet must grow with every push below.
         const remoteByNormUrl = new Map();
@@ -198,7 +230,7 @@ export function createMerge({ fastify, stremioDriver, checkAddonHealthInternal, 
             return addon
         })
 
-        const mergedAddons = mergeAddons(updatedLocalAddons, remoteAddons, normalizedChain)
+        const mergedAddons = mergeAddons(updatedLocalAddons, remoteAddons, normalizedChain, [...preserved, ...siblingManagedUrls, ...stremioExcluded])
 
         // The snapshot can drift from the live collection; repair it before writing back
         const mergedIdCounts = new Map()

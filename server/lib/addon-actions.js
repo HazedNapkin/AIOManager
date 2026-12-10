@@ -2,6 +2,7 @@ import crypto from 'crypto'
 import db from '../db.js'
 import { encrypt, decrypt } from '../crypto.js'
 import { PRIMARY_KEY, FALLBACK_KEYS } from '../keys.js'
+import { withKeyedLock } from './stremio-write-lock.js'
 
 // Byte-identical to the client tombstone key (src/lib/addon-tombstones.ts normUrl); applied
 // only to raw Hydra URLs. Keys the client already normalized are used verbatim: re-normalizing
@@ -157,36 +158,8 @@ export async function readAddonActions(syncUser, accountId, urlKeys) {
     return rows.map(toActionRow)
 }
 
-const hydraLockTails = new Map()
-
-function acquireHydraLock(key) {
-    const previous = hydraLockTails.get(key) || Promise.resolve()
-    let release
-    const current = new Promise(resolve => { release = resolve })
-    const tail = previous.then(() => current)
-    hydraLockTails.set(key, tail)
-    return previous.then(() => () => {
-        release()
-        if (hydraLockTails.get(key) === tail) hydraLockTails.delete(key)
-    })
-}
-
-export async function withHydraFanoutLock(account, fn) {
-    const release = await acquireHydraLock(`fanout:${account.sync_user || ''}:${account.account_id}`)
-    try {
-        return await fn()
-    } finally {
-        release()
-    }
-}
-
-// Serialized per account in-process only: assumes a single writable instance, and fn
-// must keep every write in a short transaction after its platform work.
+// Serialized per account in-process only. This is the Hydra mutation lock, not the
+// Stremio write lock: the Stremio leg takes that only around its own platform write.
 export async function withHydraAccountLock(account, fn) {
-    const release = await acquireHydraLock(`${account.sync_user || ''}\u0000${account.account_id}`)
-    try {
-        return await fn(db)
-    } finally {
-        release()
-    }
+    return withKeyedLock(`hydra:${account.sync_user || ''}:${account.account_id}`, () => fn(db))
 }
