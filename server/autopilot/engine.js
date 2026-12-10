@@ -19,7 +19,7 @@ import { createConnectionRetry } from './v1/connection-retry.js'
 import { createCycleCache } from './v1/cycle-cache.js'
 import { scrubUrls } from './v1/url-ref.js'
 import { autopilotTripwire, guardFetch, guardProvider } from './write-tripwire.js'
-import { withExternalManagement } from './v1/external-management.js'
+import { withExternalManagement, externalFlagKey } from './v1/external-management.js'
 
 export { stableStringify, addonListChanged, runFullRuleUpdate } from './v1/commit.js'
 export { RULE_SKIP_REASONS, evaluateRuleSkip, resolveRuleSkipReason } from './v1/failover-evaluate.js'
@@ -37,7 +37,9 @@ export function createAutopilotEngine(fastify, rawReconciler = null, deps = {}) 
     autopilotTripwire.attachLogger(fastify.log)
 
     const stremioDriver = guardProvider(deps.stremioDriver ?? createStremioDriver(), STREMIO_READS)
-    const reconciler = withExternalManagement(guardProvider(rawReconciler, RECONCILER_READS), deps.isExternallyManagedAccount)
+    // External addon management flag per account, taken from the rule rows each cycle loads.
+    const externalFlags = new Map()
+    const reconciler = withExternalManagement(guardProvider(rawReconciler, RECONCILER_READS), deps.isExternallyManagedAccount, externalFlags)
 
     const RULE_RUNTIME_TTL_MS = 24 * 60 * 60 * 1000
     const MAX_RULE_RUNTIME_ENTRIES = 100000
@@ -116,6 +118,10 @@ export function createAutopilotEngine(fastify, rawReconciler = null, deps = {}) 
     const processAutopilotRule = async (rule, siblingRows = null) => {
         if (autopilotTripwire.isSafeMode()) return
         autopilotTripwire.noteRule(rule?.id)
+        // The client sends the same flag on every rule of an account, so this rule's row speaks for it.
+        if (rule?.account_id && rule.external_addon_management !== undefined) {
+            externalFlags.set(externalFlagKey(rule.account_id, rule.owner_sync_user), rule.external_addon_management === 1)
+        }
         try {
             return await processRuleUnguarded(rule, siblingRows)
         } catch (err) {

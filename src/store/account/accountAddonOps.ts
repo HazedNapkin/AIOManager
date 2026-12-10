@@ -143,7 +143,7 @@ async function pushNuvio(conn: Connection, addons: AddonDescriptor[], accountId:
 }
 
 // Hydra (CORS-fragile against arbitrary servers) + any client-side failure fall back to the server.
-async function serverReconcile(accountId: string, account: Account, connections: Connection[], options: { addons?: AddonDescriptor[]; allowCollectionShrink?: boolean; ownership?: SyncOwnership; signal?: AbortSignal } = {}): Promise<boolean> {
+export async function serverReconcile(accountId: string, account: Account, connections: Connection[], options: { addons?: AddonDescriptor[]; allowCollectionShrink?: boolean; ownership?: SyncOwnership; signal?: AbortSignal } = {}): Promise<boolean> {
     try {
         const { triggerReconciliation } = await import('@/api/connection')
         assertLive(options.ownership, options.signal)

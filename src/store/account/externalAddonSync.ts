@@ -119,6 +119,26 @@ function clearEmptyReadRetry(id: string): void {
     emptyReadRetries.delete(id)
 }
 
+// A successful source read marks the source connection active in the connection status
+// store, which the Connections screens read (the account record alone is not enough).
+async function recordSourceRead(accountId: string, sot: SoT): Promise<void> {
+    if (sot.type !== 'connection' || sot.conn.enabled === false) return
+    const { useConnectionStore } = await import('@/store/connectionStore')
+    const { planConnectionStatusBatch } = await import('@/lib/connection-status-batch')
+    const plan = planConnectionStatusBatch(
+        useConnectionStore.getState().connectionStates[accountId],
+        [{ connectionId: sot.conn.id, status: 'active', error: null, remote: true }],
+        Date.now(),
+    )
+    if (!plan.changed) return
+    useConnectionStore.setState(s => ({
+        connectionStates: {
+            ...s.connectionStates,
+            [accountId]: { ...(s.connectionStates[accountId] || {}), ...plan.entries },
+        },
+    }))
+}
+
 export async function syncExternalAddonManagement(id: string, forceRefresh: boolean): Promise<{ changed: boolean, authKeyRefreshed: boolean }> {
     const store = await getStore()
     const account = getAccountById(store.getState().accounts, id)
@@ -159,6 +179,7 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
     
     phantomDebounceCache.delete(id)
     clearEmptyReadRetry(id)
+    await recordSourceRead(id, sot).catch(e => console.warn('[ExternalAddonSync] Could not record the source connection status', e))
 
     // A removal AIOManager is still pushing must not be read back in from the source.
     const liveSoT = sotAddons.filter(a => !syncManager.isPendingRemoval(id, a.transportUrl))
@@ -260,18 +281,19 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
         return c.enabled
     })
     
-    const { triggerReconciliation } = await import('@/api/connection')
+    // The shared server push reports per-connection failures (toast) and updates the
+    // connection status store, like every other sync path.
+    let serverOk = true
     if (pushConnections.length > 0) {
-        try {
-            await triggerReconciliation(id, updatedAccount.primaryConnectionId, pushConnections, finalAddons)
-        } catch (e) {
-            console.warn('[ExternalAddonSync] Push to other connections failed', e)
-        }
+        const { serverReconcile } = await import('./accountAddonOps')
+        serverOk = await serverReconcile(id, updatedAccount, pushConnections, { addons: finalAddons })
+        if (!serverOk) console.warn('[ExternalAddonSync] Push to other connections failed')
     }
     
     // Fan out to EVERY enabled Stremio login bound to the account. The login the SoT
     // was read from is skipped when it already matches the final list.
     const sotLoginId = sotStremioLoginId(updatedAccount, sot)
+    let stremioSoTOk = true
     try {
         const { pushAddonsToStremioConnections } = await import('@/lib/account-compat')
         const result = await pushAddonsToStremioConnections(updatedAccount, finalAddons, {
@@ -281,10 +303,21 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
         for (const failure of result.failed) {
             console.warn(`[ExternalAddonSync] Push to Stremio login ${failure.connectionId} failed`, failure.error)
         }
+        stremioSoTOk = !result.failed.some(f => !sotLoginId || f.connectionId === sotLoginId)
     } catch (e) {
+        stremioSoTOk = false
         console.warn('[ExternalAddonSync] Push to Stremio failed', e)
     }
-    
-    setExternalBaseline(id, finalAddons)
+
+    // The baseline is the list confirmed on the source of truth. It advances when the source
+    // already matched the merged list or the write to it landed; a failed write keeps the old
+    // baseline so the next push still carries the change. Failures on other targets do not
+    // hold it back: the source itself is confirmed, and the next push retries them.
+    const sotViaServer = sot.type === 'connection' && !isNativeStremioLogin(sot.conn)
+    if (!needsSoTPush || (sotViaServer ? serverOk : stremioSoTOk)) {
+        setExternalBaseline(id, finalAddons)
+    } else {
+        console.warn('[ExternalAddonSync] The source of truth was not updated; keeping the previous baseline.')
+    }
     return { changed: true, authKeyRefreshed: false }
 }

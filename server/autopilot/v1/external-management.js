@@ -17,9 +17,14 @@ export async function isExternallyManagedAccount(accountId, syncUser, query = db
     }
 }
 
+// Key of the per-account flag the engine records from each rule row it processes.
+export const externalFlagKey = (accountId, syncUser) => `${accountId}\0${syncUser ?? ''}`
+
 // Wraps the (tripwire-guarded) reconciler: enforceAccount calls for an externally managed
-// account carry liveBase. Every other method passes through untouched.
-export function withExternalManagement(reconciler, lookup = isExternallyManagedAccount) {
+// account carry liveBase. Every other method passes through untouched. `knownFlags` holds
+// the flag read from the rule rows the cycle already loaded, so a write needs no extra
+// query; an account the engine has not seen yet falls back to `lookup`.
+export function withExternalManagement(reconciler, lookup = isExternallyManagedAccount, knownFlags = null) {
     if (!reconciler) return reconciler
     return new Proxy(reconciler, {
         get(obj, prop) {
@@ -27,7 +32,8 @@ export function withExternalManagement(reconciler, lookup = isExternallyManagedA
             if (prop !== 'enforceAccount' || typeof value !== 'function') return value
             return async (accountId, connections, canonical, opts = {}) => {
                 const owner = (connections || []).find(c => c?.syncUser)?.syncUser ?? null
-                const liveBase = opts?.liveBase === true || await lookup(accountId, owner)
+                const known = knownFlags?.get(externalFlagKey(accountId, owner))
+                const liveBase = opts?.liveBase === true || (known !== undefined ? known : await lookup(accountId, owner))
                 return value(accountId, connections, canonical, liveBase ? { ...(opts || {}), liveBase: true } : opts)
             }
         },
