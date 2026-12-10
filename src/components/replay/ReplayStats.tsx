@@ -8,11 +8,15 @@ interface ReplayStatsProps {
 }
 
 export function ReplayStats({ data, estimatedHours = 0 }: ReplayStatsProps) {
+    const topGenre = data.topGenres?.[0]?.genre
     const stats = [
         { label: 'Titles Watched', value: data.totalTitles, sub: `${data.totalUniqueDiscoveries || 0} Total Discoveries` },
         { label: 'Hours Streamed', value: data.totalHours, sub: 'Days equivalent: ' + Math.floor(data.totalHours / 24) + (estimatedHours > 0 ? ` · ${estimatedHours.toLocaleString()} h estimated` : '') },
         { label: 'Longest Binge', value: data.longestStreak, sub: 'Consecutive day streak' },
-        { label: 'Monthly Avg', value: data.avgTitlesPerMonth, sub: 'Steady engagement' }
+        { label: 'Monthly Avg', value: data.avgTitlesPerMonth, sub: 'Steady engagement' },
+        ...(data.totalGenres > 0
+            ? [{ label: 'Genres Explored', value: data.totalGenres, sub: topGenre ? `Top: ${topGenre}` : 'Categories watched' }]
+            : []),
     ]
 
     return (

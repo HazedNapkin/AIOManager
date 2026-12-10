@@ -1,5 +1,6 @@
 import { computeWatchHours, msToHours, type RuntimeIndex, type WatchHoursRow } from '@/lib/watch-hours'
 import { MIN_PLAUSIBLE_WATCH_MS } from '@/lib/watch-time'
+import { getGenreColor } from '@/lib/genre-colors'
 
 // Mirrors MetricsWorkerItem in hooks/useMetricsWorker.ts.
 interface ActivityItem {
@@ -27,6 +28,7 @@ interface ActivityItem {
     /** Imported saved watch state; same exclusion as backfill. */
     importedSavedState?: boolean
     marked?: boolean
+    genres?: string[]
 }
 const subDays = (d: Date, n: number) => new Date(d.getTime() - n * 864e5)
 const isSeriesType = (t: string) => t === 'series' || t === 'anime' || t === 'episode'
@@ -125,11 +127,20 @@ interface TraitEntry {
     name: string
     chronotype: TraitMeta
     formatLoyalty: TraitMeta
+    topGenre: { label: string; count: number; color: string } | null
 }
 
 interface FranchiseEntry {
     name: string
     count: number
+}
+
+interface GenreBreakdownEntry {
+    name: string
+    count: number
+    hours: number
+    percentage: number
+    color: string
 }
 
 interface TopAllTimeEntry {
@@ -169,6 +180,8 @@ interface MetricsResult {
     userPersonas: PersonaEntry[]
     userTraits: TraitEntry[]
     franchiseFocus: FranchiseEntry[]
+    genreBreakdown: GenreBreakdownEntry[]
+    totalGenres: number
     rareFinds: ActivityItem[]
     streakMap: number[]
     topPilot: UserStatsEntry | null
@@ -215,6 +228,7 @@ export function computeMetrics(
         allDates: Date[]
         hourlyActivity: number[]
         formatCounts: { movie: number; series: number }
+        genreCounts: Map<string, number>
     }> = {}
     const trendingItems: Record<string, { count: number, item: ActivityItem }> = {}
     const contentStats: Record<string, {
@@ -235,6 +249,8 @@ export function computeMetrics(
     const userAwardMap: Record<string, { midnightPlays: number, weekendPlays: number, totalStarts: number, datedStarts: number, totalFinishes: number }> = {}
     const franchiseCounts: Record<string, number> = {}
     franchises.forEach(f => franchiseCounts[f.name] = 0)
+    const genreStatsMap = new Map<string, { count: number; minutes: number }>()
+    let itemsWithGenres = 0
 
     // One pass per row: the normalized row (rows arrive cloned over postMessage, so the
     // spread is skipped when the timestamp is already a Date) and its watch-hours credit
@@ -315,7 +331,8 @@ export function computeMetrics(
                 recentHistory: [],
                 allDates: [],
                 hourlyActivity: new Array(24).fill(0),
-                formatCounts: { movie: 0, series: 0 }
+                formatCounts: { movie: 0, series: 0 },
+                genreCounts: new Map<string, number>()
             }
             userAwardMap[h.accountId] = { midnightPlays: 0, weekendPlays: 0, totalStarts: 0, datedStarts: 0, totalFinishes: 0 }
         }
@@ -333,6 +350,24 @@ export function computeMetrics(
 
         if (h.type === 'movie') u.formatCounts.movie++
         else if (isSeriesType(h.type)) u.formatCounts.series++
+
+        if (h.genres && h.genres.length > 0) {
+            const seenGenres = new Set<string>()
+            for (const rawGenre of h.genres) {
+                const genre = typeof rawGenre === 'string' ? rawGenre.trim() : ''
+                if (!genre || seenGenres.has(genre)) continue
+                seenGenres.add(genre)
+                const existingGenre = genreStatsMap.get(genre)
+                if (existingGenre) {
+                    existingGenre.count++
+                    existingGenre.minutes += minutes
+                } else {
+                    genreStatsMap.set(genre, { count: 1, minutes })
+                }
+                u.genreCounts.set(genre, (u.genreCounts.get(genre) || 0) + 1)
+            }
+            if (seenGenres.size > 0) itemsWithGenres++
+        }
 
         if (u.recentHistory.length < 8) {
             u.recentHistory.push(h)
@@ -481,7 +516,13 @@ export function computeMetrics(
             if (u.formatCounts.movie / total > 0.7) formatLoyalty = { label: 'The Cinephile', icon: 'Film', color: 'rose' }
             else if (u.formatCounts.series / total > 0.7) formatLoyalty = { label: 'Serial Binger', icon: 'Tv', color: 'cyan' }
         }
-        return { id, name: u.name, chronotype, formatLoyalty }
+        let topGenre: { label: string; count: number; color: string } | null = null
+        for (const [label, count] of u.genreCounts.entries()) {
+            if (!topGenre || count > topGenre.count || (count === topGenre.count && label.localeCompare(topGenre.label) < 0)) {
+                topGenre = { label, count, color: getGenreColor(label) }
+            }
+        }
+        return { id, name: u.name, chronotype, formatLoyalty, topGenre }
     })
 
     // Streaks
@@ -697,6 +738,16 @@ export function computeMetrics(
         userPersonas,
         userTraits,
         franchiseFocus: Object.entries(franchiseCounts).map(([name, count]) => ({ name, count })).filter(f => f.count > 0).sort((a, b) => b.count - a.count),
+        genreBreakdown: Array.from(genreStatsMap.entries())
+            .map(([name, data]) => ({
+                name,
+                count: data.count,
+                hours: Math.round((data.minutes / 60) * 10) / 10,
+                percentage: itemsWithGenres > 0 ? Math.min(100, Math.round((data.count / itemsWithGenres) * 100)) : 0,
+                color: getGenreColor(name),
+            }))
+            .sort((a, b) => b.count - a.count || b.hours - a.hours || a.name.localeCompare(b.name)),
+        totalGenres: genreStatsMap.size,
         rareFinds: Object.values(contentStats)
             .filter((cs) => {
                 if (cs.item.type !== 'movie' && !isSeriesType(cs.item.type)) return false

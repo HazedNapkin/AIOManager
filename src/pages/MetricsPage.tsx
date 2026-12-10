@@ -33,6 +33,7 @@ import {
     Sun,
     Coffee,
     LayoutGrid,
+    Tags,
 } from 'lucide-react'
 
 import { Suspense, useEffect, useState, useMemo, useCallback, useRef, memo } from 'react'
@@ -51,7 +52,7 @@ import { Tooltip } from '@/components/ui/tooltip'
 import { OperationProgress } from '@/components/ui/operation-progress'
 import type { DetailItem } from '@/components/activity/ActivityDetailModal'
 import { lazyChunk } from '@/lib/lazy-chunk'
-import { ActivityHeatmap, ActivitySparkline, WatchFunnel, ContentDonut, FranchiseBars, VelocityChart, WeekComparison, ContributionGraph, SessionDepth, WeeklyRhythm, ComebackRate, DropOffPoint } from '@/components/metrics'
+import { ActivityHeatmap, ActivitySparkline, WatchFunnel, ContentDonut, FranchiseBars, GenreBreakdown, VelocityChart, WeekComparison, ContributionGraph, SessionDepth, WeeklyRhythm, ComebackRate, DropOffPoint } from '@/components/metrics'
 import { pressable, PRESSABLE_FOCUS } from '@/components/metrics/pressable'
 import { rankedProfileCount } from '@/components/metrics/profile-counts'
 import { useDropStaleDetailParam } from '@/hooks/useDropStaleDetailParam'
@@ -94,8 +95,7 @@ const METRIC_PERIODS = [
 
 type MetricPeriodId = typeof METRIC_PERIODS[number]['id']
 
-// Metrics never renders genres (the worker items omit them), so skip the Cinemeta genre crawl.
-const METRICS_HISTORY_OPTIONS = { genres: false, sessions: false, includeUndatedSeriesTime: true } as const
+const METRICS_HISTORY_OPTIONS = { sessions: false, includeUndatedSeriesTime: true } as const
 
 function formatMetricHour(hour: number) {
     const normalizedHour = Number.isFinite(hour) ? ((Math.round(hour) % 24) + 24) % 24 : 0
@@ -598,7 +598,7 @@ export function MetricsPage() {
                                     </CardTitle>
                                 </CardHeader>
                                 <CardContent className="space-y-3">
-                                    <div className="grid gap-3 md:grid-cols-3">
+                                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                                         <div data-theme-part="panel" className="rounded-2xl border border-border/35 bg-muted/15 p-4">
                                             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                                                 <Clock className="h-3.5 w-3.5 text-info" />
@@ -625,6 +625,28 @@ export function MetricsPage() {
                                             <div className="mt-3 truncate text-lg font-bold tracking-tight">{stats.theLoop?.item?.name || 'No loop yet'}</div>
                                             <p className="mt-1 text-xs text-muted-foreground">
                                                 {stats.theLoop ? `${stats.theLoop.count} plays in this window.` : 'Repeat favorites will appear here.'}
+                                            </p>
+                                        </div>
+                                        <div data-theme-part="panel" className="rounded-2xl border border-border/35 bg-muted/15 p-4">
+                                            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                                                <Tags className="h-3.5 w-3.5 text-primary" />
+                                                Top genre
+                                            </div>
+                                            <div className="mt-3 flex items-center gap-2 min-w-0">
+                                                {stats.genreBreakdown?.[0] && (
+                                                    <span
+                                                        className="h-2.5 w-2.5 rounded-full shrink-0"
+                                                        style={{ background: stats.genreBreakdown[0].color }}
+                                                    />
+                                                )}
+                                                <span className="truncate text-lg font-bold tracking-tight">
+                                                    {stats.genreBreakdown?.[0]?.name || 'No genre data'}
+                                                </span>
+                                            </div>
+                                            <p className="mt-1 text-xs text-muted-foreground">
+                                                {stats.genreBreakdown?.[0]
+                                                    ? `${stats.genreBreakdown[0].percentage}% of plays · ${stats.totalGenres} ${stats.totalGenres === 1 ? 'genre' : 'genres'}`
+                                                    : 'Genres appear as titles resolve.'}
                                             </p>
                                         </div>
                                     </div>
@@ -848,39 +870,59 @@ export function MetricsPage() {
                                                 </div>
                                             </div>
                                             {traits && (
-                                                <div className="flex gap-2">
-                                                    <Tooltip content={CHRONOTYPE_DESCRIPTIONS[traits.chronotype.label] || 'Peak watching time'} side="top">
-                                                        <div data-theme-part="panel" className="flex items-center gap-2 p-2 bg-muted/30 rounded-xl border border-border/40 flex-1 min-w-0 cursor-help">
-                                                            {(() => {
-                                                                const ChronoIcon = IconMap[traits.chronotype.icon] || Clock
-                                                                const s = CHART_PALETTE[traits.chronotype.color] || CHART_PALETTE.blue
-                                                                return (
-                                                                    <>
-                                                                        <div className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0" style={{ background: s.bg }}>
-                                                                            <ChronoIcon className="h-3 w-3" style={{ color: s.text }} />
-                                                                        </div>
-                                                                        <div className="text-xs font-bold truncate">{traits.chronotype.label}</div>
-                                                                    </>
-                                                                )
-                                                            })()}
-                                                        </div>
-                                                    </Tooltip>
-                                                    <Tooltip content={FORMAT_DESCRIPTIONS[traits.formatLoyalty.label] || 'Content format preference'} side="top">
-                                                        <div data-theme-part="panel" className="flex items-center gap-2 p-2 bg-muted/30 rounded-xl border border-border/40 flex-1 min-w-0 cursor-help">
-                                                            {(() => {
-                                                                const FormatIcon = IconMap[traits.formatLoyalty.icon] || LayoutGrid
-                                                                const s = CHART_PALETTE[traits.formatLoyalty.color] || CHART_PALETTE.blue
-                                                                return (
-                                                                    <>
-                                                                        <div className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0" style={{ background: s.bg }}>
-                                                                            <FormatIcon className="h-3 w-3" style={{ color: s.text }} />
-                                                                        </div>
-                                                                        <div className="text-xs font-bold truncate">{traits.formatLoyalty.label}</div>
-                                                                    </>
-                                                                )
-                                                            })()}
-                                                        </div>
-                                                    </Tooltip>
+                                                <div className="space-y-2">
+                                                    <div className="flex gap-2">
+                                                        <Tooltip content={CHRONOTYPE_DESCRIPTIONS[traits.chronotype.label] || 'Peak watching time'} side="top">
+                                                            <div data-theme-part="panel" className="flex items-center gap-2 p-2 bg-muted/30 rounded-xl border border-border/40 flex-1 min-w-0 cursor-help">
+                                                                {(() => {
+                                                                    const ChronoIcon = IconMap[traits.chronotype.icon] || Clock
+                                                                    const s = CHART_PALETTE[traits.chronotype.color] || CHART_PALETTE.blue
+                                                                    return (
+                                                                        <>
+                                                                            <div className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0" style={{ background: s.bg }}>
+                                                                                <ChronoIcon className="h-3 w-3" style={{ color: s.text }} />
+                                                                            </div>
+                                                                            <div className="text-xs font-bold truncate">{traits.chronotype.label}</div>
+                                                                        </>
+                                                                    )
+                                                                })()}
+                                                            </div>
+                                                        </Tooltip>
+                                                        <Tooltip content={FORMAT_DESCRIPTIONS[traits.formatLoyalty.label] || 'Content format preference'} side="top">
+                                                            <div data-theme-part="panel" className="flex items-center gap-2 p-2 bg-muted/30 rounded-xl border border-border/40 flex-1 min-w-0 cursor-help">
+                                                                {(() => {
+                                                                    const FormatIcon = IconMap[traits.formatLoyalty.icon] || LayoutGrid
+                                                                    const s = CHART_PALETTE[traits.formatLoyalty.color] || CHART_PALETTE.blue
+                                                                    return (
+                                                                        <>
+                                                                            <div className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0" style={{ background: s.bg }}>
+                                                                                <FormatIcon className="h-3 w-3" style={{ color: s.text }} />
+                                                                            </div>
+                                                                            <div className="text-xs font-bold truncate">{traits.formatLoyalty.label}</div>
+                                                                        </>
+                                                                    )
+                                                                })()}
+                                                            </div>
+                                                        </Tooltip>
+                                                    </div>
+                                                    {traits.topGenre && (
+                                                        <Tooltip content="Most watched genre for this profile" side="top">
+                                                            <div data-theme-part="panel" className="flex items-center justify-between gap-2 p-2 bg-muted/30 rounded-xl border border-border/40 cursor-help">
+                                                                <div className="flex items-center gap-2 min-w-0">
+                                                                    <div
+                                                                        className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0"
+                                                                        style={{ background: `${traits.topGenre.color}20` }}
+                                                                    >
+                                                                        <Tags className="h-3 w-3" style={{ color: traits.topGenre.color }} />
+                                                                    </div>
+                                                                    <div className="text-xs font-bold truncate">{traits.topGenre.label}</div>
+                                                                </div>
+                                                                <span className="text-[11px] font-medium text-muted-foreground shrink-0 tabular-nums">
+                                                                    Top genre · {traits.topGenre.count}
+                                                                </span>
+                                                            </div>
+                                                        </Tooltip>
+                                                    )}
                                                 </div>
                                             )}
                                         </CardContent>
@@ -1266,6 +1308,17 @@ export function MetricsPage() {
                             </CardContent>
                         </Card>
                     </div>
+
+                        {/* Genre Breakdown */}
+                        <div data-theme-part="card" className="rounded-2xl border border-border/40 bg-card/50 p-3 shadow-sm space-y-4 mt-6">
+                            <div className="flex items-center justify-between gap-3">
+                                <Tooltip content="Most watched genres across your viewing history" side="top">
+                                    <h2 className="text-sm font-semibold cursor-help">Genre Breakdown</h2>
+                                </Tooltip>
+                                <StatusChip variant="muted">{stats.totalGenres || 0} {stats.totalGenres === 1 ? 'genre' : 'genres'}</StatusChip>
+                            </div>
+                            <GenreBreakdown genreBreakdown={stats.genreBreakdown} />
+                        </div>
 
                         {/* Franchise Spotlight */}
                         <div data-theme-part="card" className="rounded-2xl border border-border/40 bg-card/50 p-3 shadow-sm space-y-4 mt-6">

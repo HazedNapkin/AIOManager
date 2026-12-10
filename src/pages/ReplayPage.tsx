@@ -15,6 +15,7 @@ import { ReplayHero } from '@/components/replay/ReplayHero'
 import { ReplayStats } from '@/components/replay/ReplayStats'
 import { ReplayYearInNumbers } from '@/components/replay/ReplayYearInNumbers'
 import { ReplayTopTitles } from '@/components/replay/ReplayTopTitles'
+import { ReplayGenres } from '@/components/replay/ReplayGenres'
 import { ReplayMonths } from '@/components/replay/ReplayMonths'
 import { ReplayMilestones } from '@/components/replay/ReplayMilestones'
 import { ReplayInsights } from '@/components/replay/ReplayInsights'
@@ -126,6 +127,8 @@ export function ReplayPage() {
     const replayData = replayBundle.data
     const isSpecificMonth = typeof activeSelectedYear === 'string' && activeSelectedYear !== 'all-time' && activeSelectedYear.includes('-')
 
+    const hasGenres = (replayData?.topGenres?.length ?? 0) > 0
+
     const sections = useMemo(() => {
         const base = [
             { id: 'hero', label: 'Summary' },
@@ -133,6 +136,9 @@ export function ReplayPage() {
             { id: 'stats', label: 'Stats' },
             { id: 'titles', label: 'Top Titles' }
         ]
+        if (hasGenres) {
+            base.push({ id: 'genres', label: 'Genres' })
+        }
         if (!isSpecificMonth) {
             base.push({ id: 'months', label: 'Timeline' })
         }
@@ -142,11 +148,15 @@ export function ReplayPage() {
             { id: 'share', label: 'Share Card' }
         )
         return base
-    }, [isSpecificMonth])
+    }, [hasGenres, isSpecificMonth])
+
+    useEffect(() => {
+        setActiveSection(prev => (sections.some(s => s.id === prev) ? prev : 'hero'))
+    }, [sections])
 
     useEffect(() => {
         setActiveSection('hero')
-    }, [sections, selectedAccountId])
+    }, [selectedAccountId])
 
     const scrollToSection = (id: string) => {
         document.getElementById(`section-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -584,6 +594,7 @@ export function ReplayPage() {
                                 <div id="section-glance"><ReplayYearInNumbers data={replayData} /></div>
                                 <div id="section-stats"><ReplayStats data={replayData} estimatedHours={replayData.estimatedHours} /></div>
                                 <div id="section-titles"><ReplayTopTitles data={replayData} allTimeData={allTimeData} /></div>
+                                {hasGenres && <div id="section-genres"><ReplayGenres data={replayData} /></div>}
                                 {!isSpecificMonth && <div id="section-months"><ReplayMonths data={replayData} /></div>}
                                 <div id="section-milestones"><ReplayMilestones data={replayData} /></div>
                                 <div id="section-insights"><ReplayInsights data={replayData} /></div>

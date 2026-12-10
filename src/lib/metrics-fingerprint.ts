@@ -24,6 +24,7 @@ export interface FingerprintItem {
     mediaServer?: boolean
     mediaPlayed?: boolean
     mediaPositionMs?: number
+    genres?: string[]
 }
 
 const FNV_OFFSET = 2166136261
@@ -99,6 +100,12 @@ export function hashMetricsWorkerItem(item: FingerprintItem): number {
     h = mixField(h, item.mediaServer)
     h = mixField(h, item.mediaPlayed)
     h = mixField(h, item.mediaPositionMs)
+    if (item.genres && item.genres.length > 0) {
+        h = mixNumber(h, item.genres.length)
+        for (const genre of item.genres) h = mixString(h, genre)
+    } else {
+        h = mixField(h, undefined)
+    }
     return h >>> 0
 }
 interface ItemHashMemo { canonical: unknown; hash: number }

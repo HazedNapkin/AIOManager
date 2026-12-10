@@ -40,13 +40,16 @@ export function ReplayYearInNumbers({ data }: ReplayYearInNumbersProps) {
     const { displayYear } = useReplayDisplayMeta(data.year)
     const discoveryPct = data.discoveryPercentage ?? 0
 
-    const items = [
+    const items: Array<{ label: string; value: number; suffix: string; icon: string; text?: string }> = [
         { label: 'Airtime', value: Math.round(data.totalHours), suffix: 'h', icon: '⏱️' },
         { label: 'New Finds', value: Math.round(discoveryPct), suffix: '%', icon: '✦' },
         { label: 'Prime Time', value: 0, suffix: '', icon: '🌙', text: formatHour(data.peakHour) },
         { label: 'Binge Day', value: 0, suffix: '', icon: '🚀', text: data.peakDay },
         { label: 'Avg / Mo', value: data.avgTitlesPerMonth, suffix: '', icon: '📊' },
     ]
+    if (data.topGenres?.[0]?.genre) {
+        items.push({ label: 'Top Genre', value: 0, suffix: '', icon: '🎭', text: data.topGenres[0].genre })
+    }
 
     return (
         <section className="w-full flex flex-col items-center py-8 px-4 relative overflow-visible">

@@ -7,28 +7,7 @@ import { partitionReplayHistory } from './replay-history.ts'
 import { buildRuntimeIndex, computeWatchHours, hoursRowFromItem, msToHours, type RuntimeIndex } from '@/lib/watch-hours'
 import { format } from 'date-fns'
 import { localDayKeyOf, localMonthKey } from './local-date-keys.ts'
-
-const GENRE_COLORS: Record<string, string> = {
-    'Action': '#ef4444', // Red
-    'Adventure': '#f97316', // Orange
-    'Animation': '#eab308', // Yellow
-    'Comedy': '#22c55e', // Green
-    'Crime': '#06b6d4', // Cyan
-    'Documentary': '#3b82f6', // Blue
-    'Drama': '#8b5cf6', // Violet
-    'Family': '#a855f7', // Purple
-    'Fantasy': '#d946ef', // Pink
-    'History': '#8b5cf6', // Violet
-    'Horror': '#ef4444', // Red
-    'Music': '#ec4899', // Pink
-    'Mystery': '#8b5cf6', // Violet
-    'Romance': '#f43f5e', // Rose
-    'Science Fiction': '#06b6d4', // Cyan
-    'TV Movie': '#94a3b8', // Slate
-    'Thriller': '#ef4444', // Red
-    'War': '#451a03', // Brown
-    'Western': '#d97706' // Amber
-}
+import { getGenreColor } from './genre-colors.ts'
 
 /**
  * Hours per row from the shared helper, so Replay agrees with Metrics and Activity. Credit is
@@ -138,6 +117,7 @@ export function computeReplayData(
     }>()
 
     const genreMap = new Map<string, number>()
+    let itemsWithGenres = 0
     const monthMap = new Map<string, {
         titles: Set<string>,
         hours: number,
@@ -161,10 +141,15 @@ export function computeReplayData(
         if (isPlausibleWatchMs(watchYear)) current.years.add(watchYear)
         titleMap.set(uniqueId, current)
 
-        if (item.genres) {
-            for (const genre of item.genres) {
+        if (item.genres && item.genres.length > 0) {
+            const seenGenres = new Set<string>()
+            for (const rawGenre of item.genres) {
+                const genre = typeof rawGenre === 'string' ? rawGenre.trim() : ''
+                if (!genre || seenGenres.has(genre)) continue
+                seenGenres.add(genre)
                 genreMap.set(genre, (genreMap.get(genre) || 0) + 1)
             }
+            if (seenGenres.size > 0) itemsWithGenres++
         }
     })
 
@@ -198,15 +183,14 @@ export function computeReplayData(
         .sort((a, b) => b.totalHours - a.totalHours || b.watchCount - a.watchCount)
         .map((t, i) => ({ ...t, rank: i + 1 }))
 
-    const totalItems = filteredHistory.length
     const topGenres: GenreStat[] = Array.from(genreMap.entries())
         .map(([genre, count]) => ({
             genre,
             count,
-            percentage: Math.round((count / totalItems) * 100),
-            color: GENRE_COLORS[genre] || '#6366f1'
+            percentage: itemsWithGenres > 0 ? Math.min(100, Math.round((count / itemsWithGenres) * 100)) : 0,
+            color: getGenreColor(genre)
         }))
-        .sort((a, b) => b.count - a.count)
+        .sort((a, b) => b.count - a.count || a.genre.localeCompare(b.genre))
 
     const months: MonthStat[] = []
     if (targetYear !== 'all-time' && !isSpecificMonth) {

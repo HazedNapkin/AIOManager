@@ -1,10 +1,11 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { useParams } from 'react-router-dom'
 import { ChevronUp, ChevronDown } from 'lucide-react'
 import { ReplayHero } from '@/components/replay/ReplayHero'
 import { ReplayYearInNumbers } from '@/components/replay/ReplayYearInNumbers'
 import { ReplayStats } from '@/components/replay/ReplayStats'
 import { ReplayTopTitles } from '@/components/replay/ReplayTopTitles'
+import { ReplayGenres } from '@/components/replay/ReplayGenres'
 import { ReplayMonths } from '@/components/replay/ReplayMonths'
 import { ReplayMilestones } from '@/components/replay/ReplayMilestones'
 import { ReplayInsights } from '@/components/replay/ReplayInsights'
@@ -12,23 +13,32 @@ import { ReplayShareCard } from '@/components/replay/ReplayShareCard'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import { decodeReplayShare, shareTokenFromLocation, stripShareIdParam, type DecodedReplayShare } from '@/lib/replay-share-codec'
 
-const sections = [
-    { id: 'hero', label: 'Overview' },
-    { id: 'glance', label: 'At a Glance' },
-    { id: 'stats', label: 'Stats' },
-    { id: 'titles', label: 'Top Titles' },
-    { id: 'months', label: 'Timeline' },
-    { id: 'milestones', label: 'Milestones' },
-    { id: 'insights', label: 'Insights' },
-    { id: 'share', label: 'Share Card' },
-]
-
 export function ReplaySharePage() {
     useDocumentTitle('Replay')
     const { token } = useParams<{ token: string }>()
     const [decoded, setDecoded] = useState<DecodedReplayShare | null | 'error' | 'loading'>('loading')
     const [activeSection, setActiveSection] = useState('hero')
     const scrollContainerRef = useRef<HTMLDivElement>(null)
+
+    const hasGenres = typeof decoded === 'object' && decoded !== null && (decoded.data.topGenres?.length ?? 0) > 0
+    const hasMonths = typeof decoded === 'object' && decoded !== null && (decoded.data.monthlyBreakdown?.length ?? 0) > 0
+
+    const sections = useMemo(() => {
+        const base = [
+            { id: 'hero', label: 'Overview' },
+            { id: 'glance', label: 'At a Glance' },
+            { id: 'stats', label: 'Stats' },
+            { id: 'titles', label: 'Top Titles' },
+        ]
+        if (hasGenres) base.push({ id: 'genres', label: 'Genres' })
+        if (hasMonths) base.push({ id: 'months', label: 'Timeline' })
+        base.push(
+            { id: 'milestones', label: 'Milestones' },
+            { id: 'insights', label: 'Insights' },
+            { id: 'share', label: 'Share Card' },
+        )
+        return base
+    }, [hasGenres, hasMonths])
 
     const scrollToSection = (id: string) => {
         document.getElementById(`section-${id}`)?.scrollIntoView({
@@ -66,7 +76,7 @@ export function ReplaySharePage() {
             })
         }, 500)
         return () => { clearTimeout(timer); observerRef.current?.disconnect() }
-    }, [])
+    }, [sections, decoded])
 
     useEffect(() => {
         const shareToken = shareTokenFromLocation(token, window.location.hash)
@@ -191,7 +201,8 @@ export function ReplaySharePage() {
                     <div id="section-glance"><ReplayYearInNumbers data={data} /></div>
                     <div id="section-stats"><ReplayStats data={data} /></div>
                     <div id="section-titles"><ReplayTopTitles data={data} /></div>
-                    {data.monthlyBreakdown?.length > 0 &&
+                    {hasGenres && <div id="section-genres"><ReplayGenres data={data} /></div>}
+                    {hasMonths &&
                         <div id="section-months"><ReplayMonths data={data} /></div>}
                     <div id="section-milestones"><ReplayMilestones data={data} /></div>
                     <div id="section-insights"><ReplayInsights data={data} /></div>
