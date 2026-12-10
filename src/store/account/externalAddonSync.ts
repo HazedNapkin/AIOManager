@@ -53,10 +53,12 @@ export async function fetchSoTAddons(account: Account, sot: SoT, forceRefresh: b
             const { getCachedNuvioToken, setCachedNuvioToken, invalidateNuvioToken } = await import('@/lib/nuvio-token-cache')
             // The connection's own Nuvio instance: a token vended for the default one cannot read it.
             const baseUrl = conn.credentials?.baseUrl
-            let token = getCachedNuvioToken(conn.id)
+            // Cached tokens are scoped to the account and the Nuvio instance they were vended for.
+            const scope = { accountId: account.id, baseUrl }
+            let token = getCachedNuvioToken(conn.id, scope)
             if (!token) {
                 token = await fetchConnectionToken(account.id, conn.id, 'nuvio', baseUrl)
-                setCachedNuvioToken(conn.id, token)
+                setCachedNuvioToken(conn.id, token, scope)
             }
             const profileId = conn.credentials?.profileIndex || conn.credentials?.profileId
             const driver = nuvioDriverFor(conn)
@@ -72,7 +74,7 @@ export async function fetchSoTAddons(account: Account, sot: SoT, forceRefresh: b
                 const { invalidateNuvioProfileCache } = await import('@/lib/nuvio-profile-cache')
                 invalidateNuvioProfileCache()
                 token = await fetchConnectionToken(account.id, conn.id, 'nuvio', baseUrl, forcedHash ? { rejectedTokenHash: forcedHash } : undefined)
-                setCachedNuvioToken(conn.id, token)
+                setCachedNuvioToken(conn.id, token, scope)
                 rawAddons = await driver.readAddons(token.accessToken, profileId) as Record<string, unknown>[]
             }
             return rawAddons.map(r => ({
