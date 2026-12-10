@@ -534,9 +534,18 @@ export function createProcessRule({
                                 existingUrls.add(url)
                                 return recoveredByUrl.get(url) || addon
                             })
+                            // Recovered rows go where the write placed them (after their nearest
+                            // predecessor in the written list), not to the end of the saved list.
+                            const writtenOrder = (result.writtenOrder || []).map(u => normalizeAddonUrl(u).toLowerCase())
+                            const indexIn = (url) => reconciledList.findIndex(a => normalizeAddonUrl(a?.transportUrl || '').toLowerCase() === url)
                             for (const addon of result.recoveredAddons) {
                                 const url = normalizeAddonUrl(addon?.transportUrl || '').toLowerCase()
-                                if (url && !existingUrls.has(url)) reconciledList.push(addon)
+                                if (!url || existingUrls.has(url)) continue
+                                const wi = writtenOrder.indexOf(url)
+                                let at = -1
+                                for (let j = wi - 1; j >= 0 && at === -1; j--) { const k = indexIn(writtenOrder[j]); if (k !== -1) at = k + 1 }
+                                reconciledList.splice(at === -1 ? (wi === 0 ? 0 : reconciledList.length) : at, 0, addon)
+                                existingUrls.add(url)
                             }
                         } else {
                             reconciledList = baseList

@@ -176,3 +176,33 @@ test('Nuvio connection-only failover and recovery shrink the persisted addon_lis
         cleanupTestEnv()
     }
 })
+
+// --- placement of rows rebuilt from the live list ----------------------------
+
+const rebuilt = url => ({ transportUrl: url, manifest: { name: url }, flags: { enabled: true } })
+const urlOfRow = a => norm(a?.transportUrl || a?.url)
+
+test('rebuilt chain row returns to its canonical slot instead of the end', async () => {
+    const { placeRebuiltRows } = await import('../providers/reconciler.js')
+    const canonical = [addon(A), addon(S), addon(B), addon(C)]
+    const out = [addon(A), addon(B), addon(C)]
+    const live = [liveRow(A), liveRow(S), liveRow(B), liveRow(C)]
+    const placed = placeRebuiltRows(out, [rebuilt(S)], canonical, live, urlOfRow)
+    assert.deepEqual(urls(placed), [A, S, B, C].map(norm))
+})
+
+test('rebuilt row the canonical list lacks follows its live neighbour', async () => {
+    const { placeRebuiltRows } = await import('../providers/reconciler.js')
+    const canonical = [addon(A), addon(B), addon(C)]
+    const live = [liveRow(A), liveRow(B), liveRow(S), liveRow(C)]
+    const placed = placeRebuiltRows([...canonical], [rebuilt(S)], canonical, live, urlOfRow)
+    assert.deepEqual(urls(placed), [A, B, S, C].map(norm))
+})
+
+test('rebuilt row first in the live list goes first', async () => {
+    const { placeRebuiltRows } = await import('../providers/reconciler.js')
+    const canonical = [addon(A), addon(B)]
+    const live = [liveRow(S), liveRow(A), liveRow(B)]
+    const placed = placeRebuiltRows([...canonical], [rebuilt(S)], canonical, live, urlOfRow)
+    assert.deepEqual(urls(placed), [S, A, B].map(norm))
+})

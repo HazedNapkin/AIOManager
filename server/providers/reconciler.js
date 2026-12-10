@@ -548,6 +548,10 @@ async function reconcileForeignChains(driver, connection, canonical, requiredUrl
         pruneState.pruned = pruned.pruned
     }
     const present = new Set(out.map(urlOf))
+    // Rows rebuilt from the live list below are placed by position, not appended: an
+    // appended chain sinks to the bottom of an ordered platform list (Nuvio sort_order)
+    // on every write.
+    const added = []
     for (const row of live) {
         const url = urlOf(row)
         // Mirror ONLY the named foreign-chain members. Any other live row is one the
@@ -560,7 +564,7 @@ async function reconcileForeignChains(driver, connection, canonical, requiredUrl
         if (present.has(url)) continue
         if ((row.flags?.enabled ?? row.enabled) === false) continue
         present.add(url)
-        out.push({
+        added.push({
             transportUrl: row.transportUrl || row.url,
             manifest: row.manifest || { name: row.name || '' },
             flags: { ...(row.flags || {}), enabled: (row.flags?.enabled ?? row.enabled) !== false },
@@ -573,12 +577,13 @@ async function reconcileForeignChains(driver, connection, canonical, requiredUrl
         const url = urlOf(row)
         if (!url || !own.has(url) || excluded?.has(url) || present.has(url)) continue
         present.add(url)
-        out.push({
+        added.push({
             transportUrl: row.transportUrl || row.url,
             manifest: row.manifest || { name: row.name || '' },
             flags: { ...(row.flags || {}), enabled: (row.flags?.enabled ?? row.enabled) !== false },
         })
     }
+    if (added.length > 0) out = placeRebuiltRows(out, added, canonical, live, urlOf)
     // A stale connection-only snapshot can contain a managed chain only as
     // disabled rows (or omit it entirely). Once the live provider has supplied
     // the named members, apply the decided target before the final guard. This
@@ -642,6 +647,32 @@ async function reconcileForeignChains(driver, connection, canonical, requiredUrl
     }
     trace('reconciler', 'reconcileForeignChains.merged', { platform: connection.platform, foreign: foreign.size, count: out.length })
     return out
+}
+
+// Inserts rows rebuilt from the live list into `out` by position instead of appending
+// them. A row the canonical list carried goes back to its canonical slot (before the
+// first kept row that came after it there); any other row goes after its nearest live
+// predecessor present in the list, else before its nearest live successor, else last.
+export function placeRebuiltRows(out, added, canonical, live, urlOf) {
+    const result = [...out]
+    const canonIdx = new Map()
+    ;(canonical || []).forEach((row, i) => { const url = urlOf(row); if (url && !canonIdx.has(url)) canonIdx.set(url, i) })
+    const liveUrls = (Array.isArray(live) ? live : []).map(urlOf)
+    const indexIn = (url) => result.findIndex(r => urlOf(r) === url)
+    const known = added.filter(row => canonIdx.has(urlOf(row))).sort((a, b) => canonIdx.get(urlOf(a)) - canonIdx.get(urlOf(b)))
+    for (const row of known) {
+        const ci = canonIdx.get(urlOf(row))
+        const at = result.findIndex(r => { const i = canonIdx.get(urlOf(r)); return i !== undefined && i > ci })
+        result.splice(at === -1 ? result.length : at, 0, row)
+    }
+    for (const row of added.filter(r => !canonIdx.has(urlOf(r)))) {
+        const li = liveUrls.indexOf(urlOf(row))
+        let at = -1
+        for (let j = li - 1; j >= 0 && at === -1; j--) { const k = indexIn(liveUrls[j]); if (k !== -1) at = k + 1 }
+        if (at === -1 && li !== -1) for (let j = li + 1; j < liveUrls.length && at === -1; j++) { const k = indexIn(liveUrls[j]); if (k !== -1) at = k }
+        result.splice(at === -1 ? result.length : at, 0, row)
+    }
+    return result
 }
 
 // External addon management: the platform's live list is the source of truth for every
@@ -1055,6 +1086,8 @@ export function createReconciler(fastify) {
                 .map(chain => ({ ...chain, urls: (chain.urls || []).filter(url => !preserved.has(normalizeUrl(url))) }))
         let chainGuardSkipped = false
         let recoveredAddons = []
+        // Order of the last written list, so callers can place recovered rows by position.
+        let writtenOrder = []
         const conflictHolds = {}
         // Connection-only pruning evidence: per connection, the live-read size and the
         // enabled/unmanaged/non-excluded snapshot URLs the write dropped.
@@ -1149,6 +1182,7 @@ export function createReconciler(fastify) {
                             const url = urlOf(row)
                             return url && !canonicalUrls.has(url)
                         })
+                        writtenOrder = finalList.map(urlOf).filter(Boolean)
                         if (opts.canWrite && !await opts.canWrite()) return { skip: true, reason: 'Rule was paused or removed.' }
                         return { list: finalList }
                     }, opts.workerFence, opts.platformRead)
@@ -1184,7 +1218,7 @@ export function createReconciler(fastify) {
         }
 
         trace('reconciler', 'enforceAccount.complete', { accountId, synced, timing: Date.now() - start })
-        return { synced, syncedIds, connectionStates: getConnectionStates(accountId, ownerOf(connections)), chainGuardSkipped, recoveredAddons, conflictHolds, ...(opts.pruneUnmanagedLive ? { prunedUrls } : {}) }
+        return { synced, syncedIds, connectionStates: getConnectionStates(accountId, ownerOf(connections)), chainGuardSkipped, recoveredAddons, writtenOrder, conflictHolds, ...(opts.pruneUnmanagedLive ? { prunedUrls } : {}) }
     }
 
     // Nuvio instances that reject the optional plugins table; skip after the first 401

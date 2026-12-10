@@ -222,6 +222,7 @@ export function createWriters({ fastify, nowMs, reconciler, stremioDriver, sibli
             connectionStates: result.connectionStates || null,
             chainGuardSkipped: result.chainGuardSkipped === true,
             recoveredAddons: result.recoveredAddons || [],
+            writtenOrder: result.writtenOrder || [],
             prunedUrls: result.prunedUrls || [],
         }
     }
