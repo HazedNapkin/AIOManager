@@ -19,7 +19,7 @@ import { createConnectionRetry } from './v1/connection-retry.js'
 import { createCycleCache } from './v1/cycle-cache.js'
 import { scrubUrls } from './v1/url-ref.js'
 import { autopilotTripwire, guardFetch, guardProvider } from './write-tripwire.js'
-import { withExternalManagement, externalFlagKey } from './v1/external-management.js'
+import { withExternalManagement, externalFlagKey, isExternallyManagedAccount } from './v1/external-management.js'
 
 export { stableStringify, addonListChanged, runFullRuleUpdate } from './v1/commit.js'
 export { RULE_SKIP_REASONS, evaluateRuleSkip, resolveRuleSkipReason } from './v1/failover-evaluate.js'
@@ -94,7 +94,11 @@ export function createAutopilotEngine(fastify, rawReconciler = null, deps = {}) 
             legacyId: platform === 'stremio' ? `${accountId}:stremio` : undefined,
         })
     }
-    const { buildReconciledList } = createMerge({ fastify, stremioDriver, checkAddonHealthInternal, recordFailoverHistory, isSubstantial, fetchManifestRaw, siblingChainPlans, runtimeState, loadExcludedUrls, cycleCache })
+    const isExternallyManaged = async (accountId, syncUser) => {
+        const known = externalFlags.get(externalFlagKey(accountId, syncUser))
+        return known !== undefined ? known : (deps.isExternallyManagedAccount ?? isExternallyManagedAccount)(accountId, syncUser)
+    }
+    const { buildReconciledList } = createMerge({ fastify, stremioDriver, checkAddonHealthInternal, recordFailoverHistory, isSubstantial, fetchManifestRaw, siblingChainPlans, runtimeState, loadExcludedUrls, cycleCache, isExternallyManaged })
 
     const { writeStremioCollection, enforceConnectionOnly, syncStremioLive } = createWriters({
         fastify, nowMs, reconciler, stremioDriver, siblingChainPlans, buildReconciledList,

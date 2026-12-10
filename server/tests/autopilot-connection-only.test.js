@@ -206,3 +206,46 @@ test('rebuilt row first in the live list goes first', async () => {
     const placed = placeRebuiltRows([...canonical], [rebuilt(S)], canonical, live, urlOfRow)
     assert.deepEqual(urls(placed), [S, A, B].map(norm))
 })
+
+// --- source-app order for externally managed accounts ------------------------
+
+const liveOrder = () => import('../utils/live-order.js')
+const orderRow = (url, enabled = true, id) => ({ transportUrl: url, manifest: { id: id || url, name: url }, flags: { enabled } })
+const orderLive = (...list) => list.map(url => ({ transportUrl: url, manifest: { id: url, name: url } }))
+
+test('live order wins over the saved order', async () => {
+    const out = (await liveOrder()).followLiveOrder([orderRow(A), orderRow(B), orderRow(C)], orderLive(C, A, B))
+    assert.deepEqual(urls(out), [C, A, B].map(norm))
+})
+
+test('a disabled addon stays below the addon above it when that addon moves', async () => {
+    const out = (await liveOrder()).followLiveOrder([orderRow(A), orderRow(B), orderRow(D, false), orderRow(C)], orderLive(B, C, A))
+    assert.deepEqual(urls(out), [B, D, C, A].map(norm))
+})
+
+test('consecutive disabled addons keep their order under their anchor', async () => {
+    const out = (await liveOrder()).followLiveOrder([orderRow(A), orderRow(D, false), orderRow(E, false), orderRow(B)], orderLive(B, A))
+    assert.deepEqual(urls(out), [B, A, D, E].map(norm))
+})
+
+test('a disabled addon that is first stays first', async () => {
+    const out = (await liveOrder()).followLiveOrder([orderRow(D, false), orderRow(A), orderRow(B)], orderLive(B, A))
+    assert.deepEqual(urls(out), [D, B, A].map(norm))
+})
+
+test('a row matched by manifest id under a swapped URL keeps its live slot', async () => {
+    const swapped = { transportUrl: 'https://a2.example', manifest: { id: A, name: A } }
+    const out = (await liveOrder()).followLiveOrder([orderRow(A), orderRow(B)], [orderRow(B), swapped])
+    assert.deepEqual(urls(out), [B, A].map(norm))
+})
+
+test('an empty live read keeps the list as is', async () => {
+    const list = [orderRow(A), orderRow(B)]
+    assert.equal((await liveOrder()).followLiveOrder(list, []), list)
+})
+
+test('membership never changes', async () => {
+    const list = [orderRow(A), orderRow(D, false), orderRow(B), orderRow(C)]
+    const out = (await liveOrder()).followLiveOrder(list, orderLive(C, E, B))
+    assert.deepEqual([...urls(out)].sort(), [...urls(list)].sort())
+})

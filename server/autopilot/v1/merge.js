@@ -2,8 +2,9 @@ import { normalizeAddonUrl } from '../../utils/addon-url.js'
 import { maskContext, truncateUrl } from '../../utils/log-helpers.js'
 import { urlRef } from './url-ref.js'
 import { preserveLiveMembers } from '../one-active.js'
+import { followLiveOrder } from '../../utils/live-order.js'
 
-export function createMerge({ fastify, stremioDriver, checkAddonHealthInternal, recordFailoverHistory, isSubstantial, fetchManifestRaw, siblingChainPlans = null, runtimeState = null, loadStremioExcludedUrls = null, loadExcludedUrls = null, cycleCache = null }) {
+export function createMerge({ fastify, stremioDriver, checkAddonHealthInternal, recordFailoverHistory, isSubstantial, fetchManifestRaw, siblingChainPlans = null, runtimeState = null, loadStremioExcludedUrls = null, loadExcludedUrls = null, cycleCache = null, isExternallyManaged = null }) {
     // retainedUrls: chain members owned by other rules of the account (sibling plans),
     // preserved/contested URLs, and URLs deliberately excluded from Stremio by destination
     // policy. They are legitimately absent from a live Stremio read and must never be pruned.
@@ -262,7 +263,14 @@ export function createMerge({ fastify, stremioDriver, checkAddonHealthInternal, 
             await recordFailoverHistory({ id: ruleId, account_id: accountId }, 'self-healing', `Repaired chain state: ${drifted.map(d => `${d.enabled ? 'enabled' : 'disabled'} ${d.url}`).join(', ')}.`, '', '', { driftRepair: drifted })
         }
 
-        return { canonical: preserveLiveMembers(auditedAddons, remoteAddons, preserved), remoteAddons, normalizedActive, ...(preserved.length > 0 ? { preserveUrls: preserved } : {}) }
+        let canonical = preserveLiveMembers(auditedAddons, remoteAddons, preserved)
+        // External addon management: the order set in Stremio's own app wins over the saved
+        // snapshot's, so a reorder made there is not undone by the next swap. Addons Stremio
+        // does not carry (disabled ones) stay below the addon above them.
+        if (isExternallyManaged && await isExternallyManaged(accountId, ownerSyncUser)) {
+            canonical = followLiveOrder(canonical, remoteAddons)
+        }
+        return { canonical, remoteAddons, normalizedActive, ...(preserved.length > 0 ? { preserveUrls: preserved } : {}) }
     }
 
     return { mergeAddons, buildReconciledList }
