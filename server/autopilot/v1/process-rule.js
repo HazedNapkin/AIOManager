@@ -677,11 +677,16 @@ export function createProcessRule({
                             connTargets = targets
                             if (targets.length > 0) {
                                 const baseList = reconciledList ?? updatedAddonList
-                                const outcome = preserveUrls.length > 0
-                                    ? await reconciler.enforceAccount(rule.account_id, targets, baseList, { ...(chainOutage ? {} : { requiredUrls: chain, requiredActiveUrl: targetActiveUrl }), preserveUrls, canWrite: () => canWriteWithFence(rule), workerFence, platformRead: cycleCache?.platformRead })
+                                // Externally managed accounts always enforce: reconcileAccount writes the
+                                // Stremio-derived list as is, which would put back addons removed on these
+                                // platforms outside AIOManager. enforceAccount rebuilds from their live lists.
+                                const liveBased = rule.external_addon_management === 1
+                                const useEnforce = preserveUrls.length > 0 || liveBased
+                                const outcome = useEnforce
+                                    ? await reconciler.enforceAccount(rule.account_id, targets, baseList, { ...(chainOutage ? {} : { requiredUrls: chain, requiredActiveUrl: targetActiveUrl }), ...(preserveUrls.length > 0 ? { preserveUrls } : {}), ...(liveBased ? { liveBase: true } : {}), canWrite: () => canWriteWithFence(rule), workerFence, platformRead: cycleCache?.platformRead })
                                     : await reconciler.reconcileAccount(rule.account_id, null, conns, baseList, { canWrite: () => canWriteWithFence(rule), workerFence, platformRead: cycleCache?.platformRead })
                                 await ensureWorkerFence()
-                                const unreachedIds = preserveUrls.length > 0 ? new Set(unpushedConnectionIds(targets, outcome)) : null
+                                const unreachedIds = useEnforce ? new Set(unpushedConnectionIds(targets, outcome)) : null
                                 const unreached = targets.filter(c => c.enabled && (unreachedIds ? unreachedIds.has(c.id) : RETRYABLE_RECONCILE.has(reconcileOutcomeKey(outcome?.outcomes?.[c.id]))))
                                 confirmedScopes.push(...targets.filter(c => c.enabled && (outcome?.outcomes?.[c.id] ? ['written', 'unchanged'].includes(outcome.outcomes[c.id].outcome) : !unreached.includes(c))).map(c => c.id))
                                 const reached = targets.filter(c => !unreached.includes(c))
