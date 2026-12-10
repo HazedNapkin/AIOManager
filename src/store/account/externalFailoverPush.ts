@@ -142,4 +142,8 @@ async function pushExternalEdit(
     if (planned && allLanded) setExternalBaseline(accountId, updatedAddons)
 
     triggerSync()
+    // Autopilot writes from each rule's saved copy of the list: resend it after the edit
+    // (a reorder included), as the non-external edit path does, so a swap keeps the new order.
+    const { useAccountStore } = await import('@/store/accountStore')
+    void useAccountStore.getState().syncAutopilotRules(accountId)
 }

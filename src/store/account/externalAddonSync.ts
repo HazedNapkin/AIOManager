@@ -319,5 +319,8 @@ export async function syncExternalAddonManagement(id: string, forceRefresh: bool
     } else {
         console.warn('[ExternalAddonSync] The source of truth was not updated; keeping the previous baseline.')
     }
+    // Autopilot writes from each rule's saved copy of the list: resend it, so the next
+    // swap does not put back the order (or rows) from before this sync.
+    void store.getState().syncAutopilotRules(id)
     return { changed: true, authKeyRefreshed: false }
 }
