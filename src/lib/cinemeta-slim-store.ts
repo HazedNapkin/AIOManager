@@ -7,6 +7,12 @@ export interface SlimCinemeta {
     poster?: string
     genres?: string[]
     type?: string
+    cast?: string[]
+    directors?: string[]
+    year?: number
+    imdbRating?: number
+    collection?: string
+    enriched?: boolean
 }
 
 export interface SlimCipher {
@@ -53,6 +59,12 @@ interface StoredRecord {
     p?: string
     g?: string[]
     t?: string
+    c?: string[]
+    d?: string[]
+    y?: number
+    r?: number
+    col?: string
+    e?: 1
 }
 
 interface StoreState {
@@ -72,11 +84,18 @@ const absentKey = (mediaType: string, imdbId: string) => `x:${mediaType}:${imdbI
 function isRecord(value: unknown): value is StoredRecord {
     if (!value || typeof value !== 'object') return false
     const record = value as StoredRecord
+    const isStrArr = (v: unknown) => Array.isArray(v) && v.every(item => typeof item === 'string')
     return typeof record.at === 'number' && Number.isFinite(record.at)
         && (record.n === undefined || typeof record.n === 'string')
         && (record.p === undefined || typeof record.p === 'string')
         && (record.t === undefined || typeof record.t === 'string')
-        && (record.g === undefined || (Array.isArray(record.g) && record.g.every(genre => typeof genre === 'string')))
+        && (record.g === undefined || isStrArr(record.g))
+        && (record.c === undefined || isStrArr(record.c))
+        && (record.d === undefined || isStrArr(record.d))
+        && (record.y === undefined || (typeof record.y === 'number' && Number.isFinite(record.y)))
+        && (record.r === undefined || (typeof record.r === 'number' && Number.isFinite(record.r)))
+        && (record.col === undefined || typeof record.col === 'string')
+        && (record.e === undefined || record.e === 1)
 }
 
 export function createSlimStore(options: SlimStoreOptions): SlimStore {
@@ -157,7 +176,21 @@ export function createSlimStore(options: SlimStoreOptions): SlimStore {
                 if (now - record.at < ttlMs) {
                     target.entries.delete(imdbId)
                     target.entries.set(imdbId, record)
-                    return { kind: 'hit', value: { name: record.n, poster: record.p, genres: record.g, type: record.t } }
+                    return {
+                        kind: 'hit',
+                        value: {
+                            name: record.n,
+                            poster: record.p,
+                            genres: record.g,
+                            type: record.t,
+                            cast: record.c,
+                            directors: record.d,
+                            year: record.y,
+                            imdbRating: record.r,
+                            collection: record.col,
+                            enriched: record.e === 1 ? true : undefined,
+                        },
+                    }
                 }
                 target.entries.delete(imdbId)
             }
@@ -181,6 +214,12 @@ export function createSlimStore(options: SlimStoreOptions): SlimStore {
                 ...(value.poster ? { p: value.poster } : {}),
                 ...(value.genres?.length ? { g: value.genres } : {}),
                 ...(value.type ? { t: value.type } : {}),
+                ...(value.cast?.length ? { c: value.cast } : {}),
+                ...(value.directors?.length ? { d: value.directors } : {}),
+                ...(value.year !== undefined ? { y: value.year } : {}),
+                ...(value.imdbRating !== undefined ? { r: value.imdbRating } : {}),
+                ...(value.collection ? { col: value.collection } : {}),
+                ...(value.enriched ? { e: 1 as const } : {}),
             })
         },
 

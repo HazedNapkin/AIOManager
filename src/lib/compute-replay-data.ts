@@ -1,5 +1,23 @@
 import { ActivityItem } from '@/types/activity'
-import { ReplayData, RankedTitle, GenreStat, MonthStat, Milestone, HourlyDistribution, DailyDistribution, YearOverYearDelta } from '@/types/ReplayTypes'
+import {
+    ReplayData,
+    RankedTitle,
+    GenreStat,
+    MonthStat,
+    Milestone,
+    HourlyDistribution,
+    DailyDistribution,
+    YearOverYearDelta,
+    PersonStat,
+    FranchiseStat,
+    DecadeStat,
+    WatchingEra,
+    RatingProfile,
+    FormatSplit,
+    BiggestDayStat,
+    ReplayBookends,
+} from '@/types/ReplayTypes'
+import type { SlimCinemeta } from './cinemeta-slim-store.ts'
 import { getCinemetaPosterUrl } from '@/lib/cinemeta-utils'
 import { cumulativeWatchKey } from '@/lib/activity-utils'
 import { isDatedWatchTimestamp, isPlausibleWatchMs } from './watch-time.ts'
@@ -8,6 +26,7 @@ import { buildRuntimeIndex, computeWatchHours, hoursRowFromItem, msToHours, type
 import { format } from 'date-fns'
 import { localDayKeyOf, localMonthKey } from './local-date-keys.ts'
 import { getGenreColor } from './genre-colors.ts'
+import { getFranchiseColor, matchFranchise } from './franchises.ts'
 
 /**
  * Hours per row from the shared helper, so Replay agrees with Metrics and Activity. Credit is
@@ -59,9 +78,14 @@ export type ReplayDataWithEstimate = ReplayData & { estimatedHours: number }
 export function computeReplayData(
     rawHistory: ActivityItem[],
     targetYear: number | string,
-    options?: { canonicalConnections?: ReadonlyMap<string, string | undefined>; now?: Date }
+    options?: {
+        canonicalConnections?: ReadonlyMap<string, string | undefined>
+        now?: Date
+        metaById?: ReadonlyMap<string, SlimCinemeta>
+    }
 ): ReplayDataWithEstimate {
     const canonical = options?.canonicalConnections
+    const metaById = options?.metaById
     // Undated rows keep counter baselines but join no period; date-fns format() throws on them.
     const countsAsPlay = (item: ActivityItem) => !item.marked || !!item.mediaSources?.length
     const { context: history, dated: datedHistory } = partitionReplayHistory(rawHistory.filter(countsAsPlay))
@@ -141,9 +165,10 @@ export function computeReplayData(
         if (isPlausibleWatchMs(watchYear)) current.years.add(watchYear)
         titleMap.set(uniqueId, current)
 
-        if (item.genres && item.genres.length > 0) {
+        const rawGenres = item.genres && item.genres.length > 0 ? item.genres : metaById?.get(item.itemId)?.genres
+        if (rawGenres && rawGenres.length > 0) {
             const seenGenres = new Set<string>()
-            for (const rawGenre of item.genres) {
+            for (const rawGenre of rawGenres) {
                 const genre = typeof rawGenre === 'string' ? rawGenre.trim() : ''
                 if (!genre || seenGenres.has(genre)) continue
                 seenGenres.add(genre)
@@ -399,6 +424,302 @@ export function computeReplayData(
     const monthsWithPlays = Array.from(monthMap.values()).filter(month => month.titles.size > 0).length
     const datedHoursHistory = hoursHistory.filter(item => isDatedWatchTimestamp(item.timestamp))
 
+    // --- Extended Wrapped Analytics ---
+    const isSeriesKind = (t: string) => t === 'series' || t === 'anime' || t === 'episode'
+    const rankedById = new Map(rankedTitles.map(t => [t.itemId, t]))
+
+    // 1. Cast & Crew (actors & directors, deduplicated per unique title)
+    const actorAcc = new Map<string, { titleCount: number; totalHours: number; titles: RankedTitle[] }>()
+    const directorAcc = new Map<string, { titleCount: number; totalHours: number; titles: RankedTitle[] }>()
+    // 2. Franchises
+    const franchiseAcc = new Map<string, { titleCount: number; playCount: number; totalHours: number; titles: RankedTitle[] }>()
+    // 3. Decades & Oldest/Newest
+    const decadeCounts = new Map<number, number>()
+    let titlesWithYear = 0
+    let oldestTitle: { title: RankedTitle; year: number } | null = null
+    let newestTitle: { title: RankedTitle; year: number } | null = null
+    // 4. Ratings
+    let ratingSum = 0
+    let ratedCount = 0
+    const ratedTitles: Array<{ title: RankedTitle; rating: number }> = []
+    // 5. Format Split
+    const formatSplit: FormatSplit = {
+        movieCount: 0,
+        seriesCount: 0,
+        moviePlays: 0,
+        seriesPlays: 0,
+        movieHours: 0,
+        seriesHours: 0,
+    }
+
+    for (const title of rankedTitles) {
+        if (title.type === 'movie') {
+            formatSplit.movieCount++
+            formatSplit.moviePlays += title.watchCount
+            formatSplit.movieHours += title.totalHours
+        } else if (isSeriesKind(title.type)) {
+            formatSplit.seriesCount++
+            formatSplit.seriesPlays += title.watchCount
+            formatSplit.seriesHours += title.totalHours
+        }
+
+        const meta = metaById?.get(title.itemId)
+
+        if (meta?.cast?.length) {
+            for (const actor of meta.cast) {
+                const entry = actorAcc.get(actor)
+                if (entry) {
+                    entry.titleCount++
+                    entry.totalHours += title.totalHours
+                    if (entry.titles.length < 4) entry.titles.push(title)
+                } else {
+                    actorAcc.set(actor, { titleCount: 1, totalHours: title.totalHours, titles: [title] })
+                }
+            }
+        }
+
+        if (meta?.directors?.length) {
+            for (const director of meta.directors) {
+                const entry = directorAcc.get(director)
+                if (entry) {
+                    entry.titleCount++
+                    entry.totalHours += title.totalHours
+                    if (entry.titles.length < 4) entry.titles.push(title)
+                } else {
+                    directorAcc.set(director, { titleCount: 1, totalHours: title.totalHours, titles: [title] })
+                }
+            }
+        }
+
+        const franchise = matchFranchise(title.name, meta?.collection)
+        if (franchise) {
+            const entry = franchiseAcc.get(franchise)
+            if (entry) {
+                entry.titleCount++
+                entry.playCount += title.watchCount
+                entry.totalHours += title.totalHours
+                if (entry.titles.length < 4) entry.titles.push(title)
+            } else {
+                franchiseAcc.set(franchise, {
+                    titleCount: 1,
+                    playCount: title.watchCount,
+                    totalHours: title.totalHours,
+                    titles: [title],
+                })
+            }
+        }
+
+        if (meta?.year && meta.year >= 1880 && meta.year <= 2100) {
+            titlesWithYear++
+            const decade = Math.floor(meta.year / 10) * 10
+            decadeCounts.set(decade, (decadeCounts.get(decade) || 0) + 1)
+            if (!oldestTitle || meta.year < oldestTitle.year) oldestTitle = { title, year: meta.year }
+            if (!newestTitle || meta.year > newestTitle.year) newestTitle = { title, year: meta.year }
+        }
+
+        if (meta?.imdbRating && meta.imdbRating > 0 && meta.imdbRating <= 10) {
+            ratingSum += meta.imdbRating
+            ratedCount++
+            ratedTitles.push({ title, rating: meta.imdbRating })
+        }
+    }
+
+    formatSplit.movieHours = Math.round(formatSplit.movieHours * 10) / 10
+    formatSplit.seriesHours = Math.round(formatSplit.seriesHours * 10) / 10
+
+    const toPersonStats = (map: Map<string, { titleCount: number; totalHours: number; titles: RankedTitle[] }>): PersonStat[] =>
+        Array.from(map.entries()).map(([name, d]) => ({
+            name,
+            titleCount: d.titleCount,
+            totalHours: Math.round(d.totalHours * 10) / 10,
+            titles: d.titles,
+        }))
+
+    const allActors = toPersonStats(actorAcc)
+    const topActors = [...allActors]
+        .sort((a, b) => b.titleCount - a.titleCount || b.totalHours - a.totalHours || a.name.localeCompare(b.name))
+        .slice(0, 6)
+    const topActorsByHours = [...allActors]
+        .sort((a, b) => b.totalHours - a.totalHours || b.titleCount - a.titleCount || a.name.localeCompare(b.name))
+        .slice(0, 6)
+
+    const allDirectors = toPersonStats(directorAcc)
+    const topDirectors = [...allDirectors]
+        .sort((a, b) => b.titleCount - a.titleCount || b.totalHours - a.totalHours || a.name.localeCompare(b.name))
+        .slice(0, 6)
+    const topDirectorsByHours = [...allDirectors]
+        .sort((a, b) => b.totalHours - a.totalHours || b.titleCount - a.titleCount || a.name.localeCompare(b.name))
+        .slice(0, 6)
+
+    const topFranchises: FranchiseStat[] = Array.from(franchiseAcc.entries())
+        .map(([name, d]) => ({
+            name,
+            titleCount: d.titleCount,
+            playCount: d.playCount,
+            totalHours: Math.round(d.totalHours * 10) / 10,
+            color: getFranchiseColor(name),
+            titles: d.titles,
+        }))
+        .sort((a, b) => b.totalHours - a.totalHours || b.titleCount - a.titleCount || b.playCount - a.playCount || a.name.localeCompare(b.name))
+        .slice(0, 6)
+
+    const decadeDistribution: DecadeStat[] = Array.from(decadeCounts.entries())
+        .map(([decade, titleCount]) => ({
+            decade,
+            label: `${decade}s`,
+            titleCount,
+            percentage: titlesWithYear > 0 ? Math.round((titleCount / titlesWithYear) * 100) : 0,
+        }))
+        .sort((a, b) => a.decade - b.decade)
+
+    let ratingProfile: RatingProfile | null = null
+    if (ratedCount >= 3) {
+        const avgRating = Math.round((ratingSum / ratedCount) * 10) / 10
+        const byRatingDesc = [...ratedTitles].sort((a, b) => b.rating - a.rating || b.title.totalHours - a.title.totalHours)
+        const highestRated = byRatingDesc[0]
+        const byRatingAsc = [...ratedTitles].sort((a, b) => a.rating - b.rating || b.title.totalHours - a.title.totalHours)
+        const lowestCandidate = byRatingAsc.find(r => r.title.itemId !== highestRated?.title.itemId)
+        const label = avgRating >= 7.8
+            ? 'Prestige Seeker'
+            : avgRating >= 7.2
+                ? 'Acclaimed Taste'
+                : avgRating >= 6.5
+                    ? 'Crowd Pleaser'
+                    : 'Popcorn Lover'
+        ratingProfile = {
+            avgRating,
+            ratedCount,
+            label,
+            highestRated,
+            guiltyPleasure: lowestCandidate && lowestCandidate.rating < avgRating ? lowestCandidate : undefined,
+        }
+    }
+
+    // 6. Watching Eras (quarterly seasonal phases for year/all-time views)
+    const watchingEras: WatchingEra[] = []
+    if (!isSpecificMonth && timeHistory.length > 0) {
+        const QUARTERS = [
+            { label: 'Q1 Era', months: 'Jan – Mar' },
+            { label: 'Q2 Era', months: 'Apr – Jun' },
+            { label: 'Q3 Era', months: 'Jul – Sep' },
+            { label: 'Q4 Era', months: 'Oct – Dec' },
+        ]
+        const qBuckets = QUARTERS.map(() => ({
+            genres: new Map<string, number>(),
+            titles: new Map<string, number>(),
+            hours: 0,
+        }))
+        for (const item of timeHistory) {
+            const q = Math.floor(toDate(item).getMonth() / 3)
+            const bucket = qBuckets[q]
+            if (!bucket) continue
+            bucket.hours += (timeByRow.get(item) ?? 0) / 3600000
+            bucket.titles.set(item.itemId, (bucket.titles.get(item.itemId) || 0) + 1)
+            const genres = item.genres?.length ? item.genres : metaById?.get(item.itemId)?.genres
+            if (genres?.length) {
+                const seen = new Set<string>()
+                for (const g of genres) {
+                    const clean = g.trim()
+                    if (!clean || seen.has(clean)) continue
+                    seen.add(clean)
+                    bucket.genres.set(clean, (bucket.genres.get(clean) || 0) + 1)
+                }
+            }
+        }
+        const activeQuarters = qBuckets
+            .map((b, i) => ({ b, meta: QUARTERS[i] }))
+            .filter(({ b }) => b.titles.size > 0)
+        if (activeQuarters.length >= 2) {
+            for (const { b, meta } of activeQuarters) {
+                let topGenre = ''
+                let topGenreCount = 0
+                for (const [g, c] of b.genres.entries()) {
+                    if (c > topGenreCount || (c === topGenreCount && g.localeCompare(topGenre) < 0)) {
+                        topGenre = g
+                        topGenreCount = c
+                    }
+                }
+                let topTitleId = ''
+                let topTitleCount = 0
+                for (const [id, c] of b.titles.entries()) {
+                    if (c > topTitleCount) {
+                        topTitleId = id
+                        topTitleCount = c
+                    }
+                }
+                watchingEras.push({
+                    label: meta.label,
+                    months: meta.months,
+                    topGenre: topGenre || 'Mixed',
+                    genreColor: topGenre ? getGenreColor(topGenre) : '#818cf8',
+                    topTitle: rankedById.get(topTitleId),
+                    totalHours: Math.round(b.hours * 10) / 10,
+                    titleCount: b.titles.size,
+                })
+            }
+        }
+    }
+
+    // 7. Biggest Binge Day
+    let biggestDay: BiggestDayStat | null = null
+    if (timedPeriodHoursRows.length > 0) {
+        const dayMap = new Map<string, { hours: number; playCount: number; titleIds: Set<string> }>()
+        for (const item of timedPeriodHoursRows) {
+            const key = localDayKey(toDate(item))
+            const entry = dayMap.get(key) || { hours: 0, playCount: 0, titleIds: new Set<string>() }
+            entry.hours += (timeByRow.get(item) ?? 0) / 3600000
+            if (countsAsPlay(item)) {
+                entry.playCount++
+                entry.titleIds.add(item.itemId)
+            }
+            dayMap.set(key, entry)
+        }
+        let bestKey = ''
+        let best: { hours: number; playCount: number; titleIds: Set<string> } | null = null
+        for (const [key, entry] of dayMap.entries()) {
+            if (entry.playCount === 0) continue
+            if (!best || entry.hours > best.hours || (entry.hours === best.hours && entry.playCount > best.playCount)) {
+                bestKey = key
+                best = entry
+            }
+        }
+        if (best && bestKey) {
+            const titles = Array.from(best.titleIds)
+                .map(id => rankedById.get(id))
+                .filter((t): t is RankedTitle => !!t)
+                .slice(0, 5)
+            biggestDay = {
+                date: bestKey,
+                hours: Math.round(best.hours * 10) / 10,
+                playCount: best.playCount,
+                titles,
+            }
+        }
+    }
+
+    // 8. First & Last Watch Bookends
+    let bookends: ReplayBookends | null = null
+    if (timeHistory.length >= 2) {
+        let earliest = timeHistory[0]
+        let latest = timeHistory[0]
+        let earliestMs = toDate(earliest).getTime()
+        let latestMs = earliestMs
+        for (let i = 1; i < timeHistory.length; i++) {
+            const row = timeHistory[i]
+            const ms = toDate(row).getTime()
+            if (ms < earliestMs) { earliest = row; earliestMs = ms }
+            if (ms > latestMs) { latest = row; latestMs = ms }
+        }
+        const firstTitle = rankedById.get(earliest.itemId)
+        const lastTitle = rankedById.get(latest.itemId)
+        if (firstTitle && lastTitle && firstTitle.itemId !== lastTitle.itemId) {
+            bookends = {
+                first: { title: firstTitle, date: localDayKey(toDate(earliest)) },
+                last: { title: lastTitle, date: localDayKey(toDate(latest)) },
+            }
+        }
+    }
+
     return {
         year: targetYear,
         totalTitles: titleMap.size,
@@ -426,5 +747,18 @@ export function computeReplayData(
         discoveryPercentage,
         totalUniqueDiscoveries,
         estimatedHours: msToHours(periodEstimatedMs),
+        topActors,
+        topActorsByHours,
+        topDirectors,
+        topDirectorsByHours,
+        topFranchises,
+        decadeDistribution,
+        oldestTitle,
+        newestTitle,
+        watchingEras,
+        ratingProfile,
+        formatSplit,
+        biggestDay,
+        bookends,
     }
 }

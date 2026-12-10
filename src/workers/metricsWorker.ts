@@ -1,6 +1,7 @@
 import { computeWatchHours, msToHours, type RuntimeIndex, type WatchHoursRow } from '@/lib/watch-hours'
 import { MIN_PLAUSIBLE_WATCH_MS } from '@/lib/watch-time'
 import { getGenreColor } from '@/lib/genre-colors'
+import { matchFranchise } from '@/lib/franchises'
 
 // Mirrors MetricsWorkerItem in hooks/useMetricsWorker.ts.
 interface ActivityItem {
@@ -33,17 +34,6 @@ interface ActivityItem {
 const subDays = (d: Date, n: number) => new Date(d.getTime() - n * 864e5)
 const isSeriesType = (t: string) => t === 'series' || t === 'anime' || t === 'episode'
 const BINGE_GAP_MINUTES = 90
-
-// Keyword lists are constant, so they are lowercased once here instead of once per
-// keyword per row on every message.
-const franchises = [
-    { name: 'Marvel', keywords: ['Marvel', 'Avengers', 'Iron Man', 'Spider-Man', 'Thor', 'Guardians', 'MCU'] },
-    { name: 'Star Trek', keywords: ['Star Trek', 'Discovery', 'Picard', 'Strange New Worlds', 'Enterprise'] },
-    { name: 'Star Wars', keywords: ['Star Wars', 'Mandalorian', 'Andor', 'Ahsoka', 'Skywalker', 'Boba Fett'] },
-    { name: 'DC Universe', keywords: ['Batman', 'Superman', 'Justice League', 'The Flash', 'Wonder Woman', 'Joker'] },
-    { name: 'Game of Thrones', keywords: ['Thrones', 'House of the Dragon', 'Westeros'] }
-]
-const franchiseKeywordsLower = franchises.map(f => ({ name: f.name, keywords: f.keywords.map(k => k.toLowerCase()) }))
 
 function toLocalDayKey(ts: number): string {
     const d = new Date(ts)
@@ -247,8 +237,7 @@ export function computeMetrics(
     const thirtyDaysAgo = subDays(now, 30)
 
     const userAwardMap: Record<string, { midnightPlays: number, weekendPlays: number, totalStarts: number, datedStarts: number, totalFinishes: number }> = {}
-    const franchiseCounts: Record<string, number> = {}
-    franchises.forEach(f => franchiseCounts[f.name] = 0)
+    const franchiseCounts = new Map<string, number>()
     const genreStatsMap = new Map<string, { count: number; minutes: number }>()
     let itemsWithGenres = 0
 
@@ -316,9 +305,9 @@ export function computeMetrics(
         else typeCounts.other++
 
         // 3. Franchises
-        const nameLower = h.name.toLowerCase()
-        for (const f of franchiseKeywordsLower) {
-            if (f.keywords.some(k => nameLower.includes(k))) franchiseCounts[f.name]++
+        const franchise = matchFranchise(h.name)
+        if (franchise) {
+            franchiseCounts.set(franchise, (franchiseCounts.get(franchise) || 0) + 1)
         }
 
         // 4. User Stats & Awards
@@ -737,7 +726,7 @@ export function computeMetrics(
         seriesLoyalty,
         userPersonas,
         userTraits,
-        franchiseFocus: Object.entries(franchiseCounts).map(([name, count]) => ({ name, count })).filter(f => f.count > 0).sort((a, b) => b.count - a.count),
+        franchiseFocus: Array.from(franchiseCounts.entries()).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
         genreBreakdown: Array.from(genreStatsMap.entries())
             .map(([name, data]) => ({
                 name,

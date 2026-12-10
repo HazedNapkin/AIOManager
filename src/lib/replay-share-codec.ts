@@ -1,8 +1,20 @@
 import { deflateSync, inflateSync, strFromU8, strToU8 } from 'fflate'
-import type { ReplayData, RankedTitle, Milestone } from '@/types/ReplayTypes'
+import type {
+    ReplayData,
+    RankedTitle,
+    Milestone,
+    PersonStat,
+    FranchiseStat,
+    DecadeStat,
+    WatchingEra,
+    RatingProfile,
+    FormatSplit,
+    BiggestDayStat,
+    ReplayBookends,
+} from '@/types/ReplayTypes'
 
-export const SHARE_CODEC_VERSION = 7
-export const SHARE_FRAGMENT_SEGMENT = 'v7'
+export const SHARE_CODEC_VERSION = 8
+export const SHARE_FRAGMENT_SEGMENT = 'v8'
 
 export const MILESTONE_TEMPLATES: ReadonlyArray<Omit<Milestone, 'value' | 'unlocked'>> = [
     { id: 'titles-50', icon: '🎬', title: 'Cineplex Pass', description: 'Watched 50 unique titles', threshold: 50 },
@@ -40,7 +52,7 @@ function fromBase64Url(token: string): Uint8Array {
     return Uint8Array.from(bin, c => c.charCodeAt(0))
 }
 
-/** v7 carries no account name, connection id, base URL or non-IMDb item id. */
+/** v8 carries no account name, connection id, base URL or non-IMDb item id. */
 export function encodeReplayShare(data: ReplayData): string {
     const titlePool: Array<[string | null, string, number]> = []
     const titleIdx = new Map<string, number>()
@@ -53,7 +65,67 @@ export function encodeReplayShare(data: ReplayData): string {
         titleIdx.set(t.itemId, idx)
         return idx
     }
+    const encodePeople = (list: PersonStat[] | undefined) =>
+        (list || []).slice(0, 6).map(p => [
+            p.name,
+            p.titleCount,
+            Math.round(p.totalHours * 10) / 10,
+            (p.titles || []).slice(0, 3).map(idxOf).filter(i => i !== -1),
+        ])
     const yoy = data.yearOverYear
+    const v8Extra = [
+        encodePeople(data.topActors),
+        encodePeople(data.topActorsByHours),
+        encodePeople(data.topDirectors),
+        encodePeople(data.topDirectorsByHours),
+        (data.topFranchises || []).slice(0, 6).map(f => [
+            f.name,
+            f.titleCount,
+            f.playCount,
+            Math.round(f.totalHours * 10) / 10,
+            f.color,
+            (f.titles || []).slice(0, 4).map(idxOf).filter(i => i !== -1),
+        ]),
+        (data.decadeDistribution || []).map(d => [d.decade, d.titleCount, Math.round(d.percentage)]),
+        data.oldestTitle ? [idxOf(data.oldestTitle.title), data.oldestTitle.year] : null,
+        data.newestTitle ? [idxOf(data.newestTitle.title), data.newestTitle.year] : null,
+        (data.watchingEras || []).map(e => [
+            e.label,
+            e.months,
+            e.topGenre,
+            e.genreColor,
+            idxOf(e.topTitle),
+            Math.round(e.totalHours * 10) / 10,
+            e.titleCount,
+        ]),
+        data.ratingProfile ? [
+            data.ratingProfile.avgRating,
+            data.ratingProfile.ratedCount,
+            data.ratingProfile.label,
+            data.ratingProfile.highestRated ? [idxOf(data.ratingProfile.highestRated.title), data.ratingProfile.highestRated.rating] : null,
+            data.ratingProfile.guiltyPleasure ? [idxOf(data.ratingProfile.guiltyPleasure.title), data.ratingProfile.guiltyPleasure.rating] : null,
+        ] : null,
+        data.formatSplit ? [
+            data.formatSplit.movieCount,
+            data.formatSplit.seriesCount,
+            data.formatSplit.moviePlays,
+            data.formatSplit.seriesPlays,
+            Math.round(data.formatSplit.movieHours * 10) / 10,
+            Math.round(data.formatSplit.seriesHours * 10) / 10,
+        ] : null,
+        data.biggestDay ? [
+            data.biggestDay.date,
+            Math.round(data.biggestDay.hours * 10) / 10,
+            data.biggestDay.playCount,
+            (data.biggestDay.titles || []).slice(0, 4).map(idxOf).filter(i => i !== -1),
+        ] : null,
+        data.bookends ? [
+            idxOf(data.bookends.first.title),
+            data.bookends.first.date,
+            idxOf(data.bookends.last.title),
+            data.bookends.last.date,
+        ] : null,
+    ]
     const payload = [
         SHARE_CODEC_VERSION,
         data.year,
@@ -88,6 +160,7 @@ export function encodeReplayShare(data: ReplayData): string {
         ] : null,
         data.peakHour,
         data.peakDay,
+        v8Extra,
     ]
     return toBase64Url(deflateSync(strToU8(JSON.stringify(payload)), { level: 9 }))
 }
@@ -96,9 +169,9 @@ export function buildReplayShareUrl(origin: string, data: ReplayData): string {
     return `${origin}/replay/share/${SHARE_FRAGMENT_SEGMENT}#${encodeReplayShare(data)}`
 }
 
-/** Fragment links (v7) keep the token out of server logs and referrers; old path tokens still decode. */
+/** Fragment links (v7/v8) keep the token out of server logs and referrers; old path tokens still decode. */
 export function shareTokenFromLocation(pathToken: string | undefined, hash: string): string | null {
-    if (pathToken === SHARE_FRAGMENT_SEGMENT) return hash.replace(/^#/, '') || null
+    if (pathToken === SHARE_FRAGMENT_SEGMENT || pathToken === 'v7') return hash.replace(/^#/, '') || null
     return pathToken || null
 }
 
@@ -124,7 +197,7 @@ export function decodeReplayShare(token: string): DecodedReplayShare | null {
         const payload = JSON.parse(json)
         if (!Array.isArray(payload)) return null
         const version = payload[0]
-        if (version === 7) return decodeV7(payload)
+        if (version === 8 || version === 7) return decodeV7OrV8(payload)
         if (version === 5 || version === 6) return decodeLegacy(payload, version === 6)
         return null
     } catch {
@@ -234,8 +307,144 @@ function common(pool: RankedTitle[], o: {
     }
 }
 
-function decodeV7(p: Row): DecodedReplayShare {
-    const [, y, tt, th, tg, ls, apm, dp, tud, pers, pd, tp, t, ds, mt, hg, g, hpa, mb, m, hd, dd, yoy, ph, pdb] = p
+function decodeV8Extra(pool: RankedTitle[], extra: unknown): Partial<ReplayData> {
+    if (!Array.isArray(extra)) return {}
+    const pick = (idx: unknown): RankedTitle | undefined =>
+        typeof idx === 'number' && idx >= 0 ? pool[idx] : undefined
+    const pickList = (raw: unknown): RankedTitle[] =>
+        Array.isArray(raw) ? raw.map(pick).filter((t): t is RankedTitle => !!t) : []
+    const decodePeople = (raw: unknown): PersonStat[] =>
+        Array.isArray(raw)
+            ? (raw as Row[]).map(r => ({
+                name: String(r[0] ?? ''),
+                titleCount: Number(r[1] ?? 0),
+                totalHours: Number(r[2] ?? 0),
+                titles: pickList(r[3]),
+            })).filter(p => p.name)
+            : []
+
+    const [
+        rawActors,
+        rawActorsByHours,
+        rawDirectors,
+        rawDirectorsByHours,
+        rawFranchises,
+        rawDecades,
+        rawOldest,
+        rawNewest,
+        rawEras,
+        rawRating,
+        rawFormat,
+        rawBiggestDay,
+        rawBookends,
+    ] = extra
+
+    const topFranchises: FranchiseStat[] = Array.isArray(rawFranchises)
+        ? (rawFranchises as Row[]).map(r => ({
+            name: String(r[0] ?? ''),
+            titleCount: Number(r[1] ?? 0),
+            playCount: Number(r[2] ?? 0),
+            totalHours: Number(r[3] ?? 0),
+            color: typeof r[4] === 'string' && HEX_COLOR.test(r[4]) ? r[4] : '#6366f1',
+            titles: pickList(r[5]),
+        })).filter(f => f.name)
+        : []
+
+    const decadeDistribution: DecadeStat[] = Array.isArray(rawDecades)
+        ? (rawDecades as Row[]).map(r => {
+            const decade = Number(r[0] ?? 0)
+            return {
+                decade,
+                label: `${decade}s`,
+                titleCount: Number(r[1] ?? 0),
+                percentage: Number(r[2] ?? 0),
+            }
+        }).filter(d => d.decade >= 1880)
+        : []
+
+    const decodeYearTitle = (raw: unknown): { title: RankedTitle; year: number } | null => {
+        if (!Array.isArray(raw)) return null
+        const title = pick(raw[0])
+        const year = Number(raw[1])
+        return title && Number.isFinite(year) ? { title, year } : null
+    }
+
+    const watchingEras: WatchingEra[] = Array.isArray(rawEras)
+        ? (rawEras as Row[]).map(r => ({
+            label: String(r[0] ?? ''),
+            months: String(r[1] ?? ''),
+            topGenre: String(r[2] ?? 'Mixed'),
+            genreColor: typeof r[3] === 'string' && HEX_COLOR.test(r[3]) ? r[3] : '#818cf8',
+            topTitle: pick(r[4]),
+            totalHours: Number(r[5] ?? 0),
+            titleCount: Number(r[6] ?? 0),
+        })).filter(e => e.label)
+        : []
+
+    let ratingProfile: RatingProfile | null = null
+    if (Array.isArray(rawRating)) {
+        const hi = Array.isArray(rawRating[3]) ? { title: pick(rawRating[3][0]), rating: Number(rawRating[3][1]) } : null
+        const gp = Array.isArray(rawRating[4]) ? { title: pick(rawRating[4][0]), rating: Number(rawRating[4][1]) } : null
+        ratingProfile = {
+            avgRating: Number(rawRating[0] ?? 0),
+            ratedCount: Number(rawRating[1] ?? 0),
+            label: String(rawRating[2] ?? ''),
+            highestRated: hi?.title && Number.isFinite(hi.rating) ? { title: hi.title, rating: hi.rating } : undefined,
+            guiltyPleasure: gp?.title && Number.isFinite(gp.rating) ? { title: gp.title, rating: gp.rating } : undefined,
+        }
+    }
+
+    const formatSplit: FormatSplit | undefined = Array.isArray(rawFormat)
+        ? {
+            movieCount: Number(rawFormat[0] ?? 0),
+            seriesCount: Number(rawFormat[1] ?? 0),
+            moviePlays: Number(rawFormat[2] ?? 0),
+            seriesPlays: Number(rawFormat[3] ?? 0),
+            movieHours: Number(rawFormat[4] ?? 0),
+            seriesHours: Number(rawFormat[5] ?? 0),
+        }
+        : undefined
+
+    const biggestDay: BiggestDayStat | null = Array.isArray(rawBiggestDay)
+        ? {
+            date: String(rawBiggestDay[0] ?? ''),
+            hours: Number(rawBiggestDay[1] ?? 0),
+            playCount: Number(rawBiggestDay[2] ?? 0),
+            titles: pickList(rawBiggestDay[3]),
+        }
+        : null
+
+    let bookends: ReplayBookends | null = null
+    if (Array.isArray(rawBookends)) {
+        const firstTitle = pick(rawBookends[0])
+        const lastTitle = pick(rawBookends[2])
+        if (firstTitle && lastTitle) {
+            bookends = {
+                first: { title: firstTitle, date: String(rawBookends[1] ?? '') },
+                last: { title: lastTitle, date: String(rawBookends[3] ?? '') },
+            }
+        }
+    }
+
+    return {
+        topActors: decodePeople(rawActors),
+        topActorsByHours: decodePeople(rawActorsByHours),
+        topDirectors: decodePeople(rawDirectors),
+        topDirectorsByHours: decodePeople(rawDirectorsByHours),
+        topFranchises,
+        decadeDistribution,
+        oldestTitle: decodeYearTitle(rawOldest),
+        newestTitle: decodeYearTitle(rawNewest),
+        watchingEras,
+        ratingProfile,
+        formatSplit,
+        biggestDay,
+        bookends,
+    }
+}
+
+function decodeV7OrV8(p: Row): DecodedReplayShare {
+    const [, y, tt, th, tg, ls, apm, dp, tud, pers, pd, tp, t, ds, mt, hg, g, hpa, mb, m, hd, dd, yoy, ph, pdb, extra] = p
     const pool = buildPool(tp)
     const byId = new Map(((m || []) as Row[]).map(row => [String(row[0]), row]))
     const milestones = MILESTONE_TEMPLATES.map(tmpl => {
@@ -243,7 +452,8 @@ function decodeV7(p: Row): DecodedReplayShare {
         return { ...tmpl, unlocked: row?.[1] === 1, value: (row?.[2] as number) ?? 0 }
     })
     const rest = common(pool, { y, tt, th, tg, ls, apm, dp, tud, pers, pd, t, ds, mt, hg, g, hpa, mb, hd, dd, yoy, ph, pdb, full: true })
-    return { data: { ...rest, milestones } }
+    const v8Fields = decodeV8Extra(pool, extra)
+    return { data: { ...rest, ...v8Fields, milestones } }
 }
 
 function decodeLegacy(p: Row, isV6: boolean): DecodedReplayShare {

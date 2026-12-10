@@ -64,6 +64,73 @@ export interface YearOverYearDelta {
     currentHours: number
 }
 
+export interface PersonStat {
+    name: string
+    titleCount: number
+    totalHours: number
+    titles: RankedTitle[]
+}
+
+export interface FranchiseStat {
+    name: string
+    titleCount: number
+    playCount: number
+    totalHours: number
+    color: string
+    titles: RankedTitle[]
+}
+
+export interface DecadeStat {
+    decade: number
+    label: string
+    titleCount: number
+    percentage: number
+}
+
+export interface WatchingEra {
+    label: string
+    months: string
+    topGenre: string
+    genreColor: string
+    topTitle?: RankedTitle
+    totalHours: number
+    titleCount: number
+}
+
+export interface RatingProfile {
+    avgRating: number
+    ratedCount: number
+    label: string
+    highestRated?: { title: RankedTitle; rating: number }
+    guiltyPleasure?: { title: RankedTitle; rating: number }
+}
+
+export interface FormatSplit {
+    movieCount: number
+    seriesCount: number
+    moviePlays: number
+    seriesPlays: number
+    movieHours: number
+    seriesHours: number
+}
+
+export interface BiggestDayStat {
+    date: string
+    hours: number
+    playCount: number
+    titles: RankedTitle[]
+}
+
+export interface BookendWatch {
+    title: RankedTitle
+    date: string
+}
+
+export interface ReplayBookends {
+    first: BookendWatch
+    last: BookendWatch
+}
+
 export interface ReplayData {
     year: number | string // 'all-time', flat year (2026), or specific month ('2026-01')
     totalTitles: number
@@ -91,4 +158,18 @@ export interface ReplayData {
     peakDay: string
     discoveryPercentage: number   // % of titles that were brand new
     totalUniqueDiscoveries: number
+    // Extended Wrapped stats
+    topActors?: PersonStat[]
+    topActorsByHours?: PersonStat[]
+    topDirectors?: PersonStat[]
+    topDirectorsByHours?: PersonStat[]
+    topFranchises?: FranchiseStat[]
+    decadeDistribution?: DecadeStat[]
+    oldestTitle?: { title: RankedTitle; year: number } | null
+    newestTitle?: { title: RankedTitle; year: number } | null
+    watchingEras?: WatchingEra[]
+    ratingProfile?: RatingProfile | null
+    formatSplit?: FormatSplit
+    biggestDay?: BiggestDayStat | null
+    bookends?: ReplayBookends | null
 }

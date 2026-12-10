@@ -1,15 +1,20 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { useParams } from 'react-router-dom'
-import { ChevronUp, ChevronDown } from 'lucide-react'
+import { ChevronUp, ChevronDown, Layers, ScrollText } from 'lucide-react'
 import { ReplayHero } from '@/components/replay/ReplayHero'
 import { ReplayYearInNumbers } from '@/components/replay/ReplayYearInNumbers'
 import { ReplayStats } from '@/components/replay/ReplayStats'
 import { ReplayTopTitles } from '@/components/replay/ReplayTopTitles'
 import { ReplayGenres } from '@/components/replay/ReplayGenres'
+import { ReplayCastAndCrew } from '@/components/replay/ReplayCastAndCrew'
+import { ReplayFranchises } from '@/components/replay/ReplayFranchises'
+import { ReplayEras } from '@/components/replay/ReplayEras'
+import { ReplayMoments } from '@/components/replay/ReplayMoments'
 import { ReplayMonths } from '@/components/replay/ReplayMonths'
 import { ReplayMilestones } from '@/components/replay/ReplayMilestones'
 import { ReplayInsights } from '@/components/replay/ReplayInsights'
 import { ReplayShareCard } from '@/components/replay/ReplayShareCard'
+import { ReplayStoryDeck, type ReplayStorySlide } from '@/components/replay/ReplayStoryDeck'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import { decodeReplayShare, shareTokenFromLocation, stripShareIdParam, type DecodedReplayShare } from '@/lib/replay-share-codec'
 
@@ -17,11 +22,22 @@ export function ReplaySharePage() {
     useDocumentTitle('Replay')
     const { token } = useParams<{ token: string }>()
     const [decoded, setDecoded] = useState<DecodedReplayShare | null | 'error' | 'loading'>('loading')
+    const [viewMode, setViewMode] = useState<'scroll' | 'story'>('scroll')
     const [activeSection, setActiveSection] = useState('hero')
     const scrollContainerRef = useRef<HTMLDivElement>(null)
 
-    const hasGenres = typeof decoded === 'object' && decoded !== null && (decoded.data.topGenres?.length ?? 0) > 0
-    const hasMonths = typeof decoded === 'object' && decoded !== null && (decoded.data.monthlyBreakdown?.length ?? 0) > 0
+    const shareData = typeof decoded === 'object' && decoded !== null ? decoded.data : null
+    const hasGenres = (shareData?.topGenres?.length ?? 0) > 0
+    const hasCast = ((shareData?.topActors?.length ?? 0) + (shareData?.topDirectors?.length ?? 0)) > 0
+    const hasFranchises = (shareData?.topFranchises?.length ?? 0) > 0
+    const hasEras = ((shareData?.decadeDistribution?.length ?? 0) + (shareData?.watchingEras?.length ?? 0)) > 0
+    const hasMoments = !!(
+        shareData?.biggestDay
+        || shareData?.bookends
+        || shareData?.ratingProfile
+        || ((shareData?.formatSplit?.movieCount ?? 0) + (shareData?.formatSplit?.seriesCount ?? 0) > 0)
+    )
+    const hasMonths = (shareData?.monthlyBreakdown?.length ?? 0) > 0
 
     const sections = useMemo(() => {
         const base = [
@@ -31,6 +47,10 @@ export function ReplaySharePage() {
             { id: 'titles', label: 'Top Titles' },
         ]
         if (hasGenres) base.push({ id: 'genres', label: 'Genres' })
+        if (hasCast) base.push({ id: 'cast', label: 'Cast & Crew' })
+        if (hasFranchises) base.push({ id: 'franchises', label: 'Universes' })
+        if (hasEras) base.push({ id: 'eras', label: 'Eras' })
+        if (hasMoments) base.push({ id: 'moments', label: 'Moments' })
         if (hasMonths) base.push({ id: 'months', label: 'Timeline' })
         base.push(
             { id: 'milestones', label: 'Milestones' },
@@ -38,7 +58,7 @@ export function ReplaySharePage() {
             { id: 'share', label: 'Share Card' },
         )
         return base
-    }, [hasGenres, hasMonths])
+    }, [hasGenres, hasCast, hasFranchises, hasEras, hasMoments, hasMonths])
 
     const scrollToSection = (id: string) => {
         document.getElementById(`section-${id}`)?.scrollIntoView({
@@ -133,12 +153,40 @@ export function ReplaySharePage() {
                     <img src="/logo.png" alt="" loading="lazy" style={{ width: '20px', height: '20px', objectFit: 'contain' }} />
                     <span style={{ fontFamily: '"Inter", monospace', fontSize: '11px', fontWeight: 700, letterSpacing: '0.1em', color: 'white', textTransform: 'uppercase' }}>AIOManager</span>
                 </div>
-                <a href="/" style={{ fontFamily: '"Inter", sans-serif', fontSize: '13px', fontWeight: 700, color: '#818cf8', textDecoration: 'none', background: 'rgba(99,102,241,0.15)', border: '1px solid rgba(99,102,241,0.3)', borderRadius: '999px', padding: '6px 16px' }}>
-                    Try AIOManager
-                </a>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <div className="inline-flex items-center gap-0.5 p-1 rounded-full bg-white/5 border border-white/10">
+                        {([
+                            { id: 'scroll', label: 'Scroll', Icon: ScrollText },
+                            { id: 'story', label: 'Story', Icon: Layers },
+                        ] as const).map(({ id, label, Icon }) => {
+                            const active = viewMode === id
+                            return (
+                                <button
+                                    key={id}
+                                    type="button"
+                                    aria-pressed={active}
+                                    aria-label={`${label} mode`}
+                                    onClick={() => setViewMode(id)}
+                                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold uppercase tracking-wider transition-all"
+                                    style={{
+                                        background: active ? 'white' : 'transparent',
+                                        color: active ? 'black' : 'rgba(255,255,255,0.55)',
+                                    }}
+                                >
+                                    <Icon className="w-3.5 h-3.5" />
+                                    <span className="hidden sm:inline">{label}</span>
+                                </button>
+                            )
+                        })}
+                    </div>
+                    <a href="/" style={{ fontFamily: '"Inter", sans-serif', fontSize: '13px', fontWeight: 700, color: '#818cf8', textDecoration: 'none', background: 'rgba(99,102,241,0.15)', border: '1px solid rgba(99,102,241,0.3)', borderRadius: '999px', padding: '6px 16px' }}>
+                        Try AIOManager
+                    </a>
+                </div>
             </div>
 
-            {/* Floating nav pill */}
+            {/* Floating nav pill (Scroll mode only) */}
+            {viewMode === 'scroll' && (
             <div className="fixed top-1/2 left-6 -translate-y-1/2 z-50 flex flex-col 
                 gap-3 p-2 bg-white/5 border border-white/10 shadow-2xl rounded-full 
                 hidden md:flex backdrop-blur-md items-center">
@@ -190,8 +238,37 @@ export function ReplaySharePage() {
                     <ChevronDown className="w-5 h-5" />
                 </button>
             </div>
+            )}
 
-            {/* MAIN SCROLL CONTAINER - Now using natural browser scrolling */}
+            {viewMode === 'story' ? (
+                <ReplayStoryDeck
+                    onExitStory={() => setViewMode('scroll')}
+                    slides={([
+                        {
+                            id: 'hero',
+                            label: 'Overview',
+                            content: (
+                                <div>
+                                    <ReplayHero data={data} userName={userName} />
+                                    <ReplayYearInNumbers data={data} />
+                                </div>
+                            ),
+                        },
+                        { id: 'stats', label: 'Stats', content: <ReplayStats data={data} /> },
+                        { id: 'titles', label: 'Top Titles', content: <ReplayTopTitles data={data} /> },
+                        ...(hasGenres ? [{ id: 'genres', label: 'Genres', content: <ReplayGenres data={data} /> }] : []),
+                        ...(hasCast ? [{ id: 'cast', label: 'Cast & Crew', content: <ReplayCastAndCrew data={data} /> }] : []),
+                        ...(hasFranchises ? [{ id: 'franchises', label: 'Universes', content: <ReplayFranchises data={data} /> }] : []),
+                        ...(hasEras ? [{ id: 'eras', label: 'Eras', content: <ReplayEras data={data} /> }] : []),
+                        ...(hasMoments ? [{ id: 'moments', label: 'Moments', content: <ReplayMoments data={data} /> }] : []),
+                        ...(hasMonths ? [{ id: 'months', label: 'Timeline', content: <ReplayMonths data={data} /> }] : []),
+                        { id: 'milestones', label: 'Milestones', content: <ReplayMilestones data={data} /> },
+                        { id: 'insights', label: 'Insights', content: <ReplayInsights data={data} /> },
+                        { id: 'share', label: 'Share Card', content: <div className="py-12"><ReplayShareCard data={data} userName={userName} hideButtons={true} /></div> },
+                    ] satisfies ReplayStorySlide[])}
+                />
+            ) : (
+            /* MAIN SCROLL CONTAINER - Now using natural browser scrolling */
             <div
                 ref={scrollContainerRef}
                 className="relative z-10 w-full no-scrollbar"
@@ -202,6 +279,10 @@ export function ReplaySharePage() {
                     <div id="section-stats"><ReplayStats data={data} /></div>
                     <div id="section-titles"><ReplayTopTitles data={data} /></div>
                     {hasGenres && <div id="section-genres"><ReplayGenres data={data} /></div>}
+                    {hasCast && <div id="section-cast"><ReplayCastAndCrew data={data} /></div>}
+                    {hasFranchises && <div id="section-franchises"><ReplayFranchises data={data} /></div>}
+                    {hasEras && <div id="section-eras"><ReplayEras data={data} /></div>}
+                    {hasMoments && <div id="section-moments"><ReplayMoments data={data} /></div>}
                     {hasMonths &&
                         <div id="section-months"><ReplayMonths data={data} /></div>}
                     <div id="section-milestones"><ReplayMilestones data={data} /></div>
@@ -226,6 +307,7 @@ export function ReplaySharePage() {
                     </a>
                 </div>
             </div>
+            )}
         </div>
     )
 }

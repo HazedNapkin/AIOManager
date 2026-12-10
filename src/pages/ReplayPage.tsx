@@ -1,9 +1,10 @@
 import { useMemo, useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Sparkles, AlertCircle, ChevronUp, ChevronDown, CalendarDays, X, Users } from 'lucide-react'
+import { ArrowLeft, Sparkles, AlertCircle, ChevronUp, ChevronDown, CalendarDays, X, Users, Layers, ScrollText } from 'lucide-react'
 import { useLibraryCache } from '@/store/libraryCache'
 import { useWatchHistory } from '@/hooks/useWatchHistory'
+import { useReplayMeta } from '@/hooks/useReplayMeta'
 import { useAccountStore } from '@/store/accountStore'
 import { useUIStore } from '@/store/uiStore'
 import { maskedDisplayName } from '@/components/common/AccountSwitcher'
@@ -16,10 +17,15 @@ import { ReplayStats } from '@/components/replay/ReplayStats'
 import { ReplayYearInNumbers } from '@/components/replay/ReplayYearInNumbers'
 import { ReplayTopTitles } from '@/components/replay/ReplayTopTitles'
 import { ReplayGenres } from '@/components/replay/ReplayGenres'
+import { ReplayCastAndCrew } from '@/components/replay/ReplayCastAndCrew'
+import { ReplayFranchises } from '@/components/replay/ReplayFranchises'
+import { ReplayEras } from '@/components/replay/ReplayEras'
+import { ReplayMoments } from '@/components/replay/ReplayMoments'
 import { ReplayMonths } from '@/components/replay/ReplayMonths'
 import { ReplayMilestones } from '@/components/replay/ReplayMilestones'
 import { ReplayInsights } from '@/components/replay/ReplayInsights'
 import { ReplayShareCard } from '@/components/replay/ReplayShareCard'
+import { ReplayStoryDeck, type ReplayStorySlide } from '@/components/replay/ReplayStoryDeck'
 import { ReplayAccountSwitcher } from '@/components/replay/ReplayAccountSwitcher'
 import { replayEntrancePlayed } from '@/components/replay/replay-entrance'
 import { cn } from '@/lib/utils'
@@ -40,6 +46,7 @@ export function ReplayPage() {
     const accounts = useAccountStore(s => s.accounts)
     const canonicalConnections = useMemo(() => canonicalStremioConnections(accounts), [accounts])
     const [userSelectedYear, setUserSelectedYear] = useState<number | string | null>(null)
+    const [viewMode, setViewMode] = useState<'scroll' | 'story'>('scroll')
     const [activeSection, setActiveSection] = useState('hero')
     const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
     const reduceMotion = useReducedMotion()
@@ -97,6 +104,8 @@ export function ReplayPage() {
         return replayItemsForAccount(items, selectedAccountId)
     }, [items, selectedAccountId])
 
+    const { metaById } = useReplayMeta(filteredItems)
+
     // Reset the chosen year whenever the account changes, including back/forward navigation.
     const previousAccountRef = useRef(selectedAccountId)
     useEffect(() => {
@@ -116,11 +125,12 @@ export function ReplayPage() {
         if (!filteredItems.length) {
             return { allTime: null as ReplayDataWithEstimate | null, period: 'all-time' as number | string, data: null as ReplayDataWithEstimate | null }
         }
-        const allTime = cachedReplayData(filteredItems, 'all-time', canonicalConnections)
+        const now = new Date()
+        const allTime = cachedReplayData(filteredItems, 'all-time', canonicalConnections, now, metaById)
         const period = userSelectedYear ?? (allTime.availableYears?.[0] ?? 'all-time')
-        const data = cachedReplayData(filteredItems, period, canonicalConnections)
+        const data = cachedReplayData(filteredItems, period, canonicalConnections, now, metaById)
         return { allTime, period, data }
-    }, [filteredItems, userSelectedYear, canonicalConnections])
+    }, [filteredItems, userSelectedYear, canonicalConnections, metaById])
 
     const allTimeData = replayBundle.allTime
     const activeSelectedYear = replayBundle.period
@@ -128,6 +138,15 @@ export function ReplayPage() {
     const isSpecificMonth = typeof activeSelectedYear === 'string' && activeSelectedYear !== 'all-time' && activeSelectedYear.includes('-')
 
     const hasGenres = (replayData?.topGenres?.length ?? 0) > 0
+    const hasCast = ((replayData?.topActors?.length ?? 0) + (replayData?.topDirectors?.length ?? 0)) > 0
+    const hasFranchises = (replayData?.topFranchises?.length ?? 0) > 0
+    const hasEras = ((replayData?.decadeDistribution?.length ?? 0) + (replayData?.watchingEras?.length ?? 0)) > 0
+    const hasMoments = !!(
+        replayData?.biggestDay
+        || replayData?.bookends
+        || replayData?.ratingProfile
+        || ((replayData?.formatSplit?.movieCount ?? 0) + (replayData?.formatSplit?.seriesCount ?? 0) > 0)
+    )
 
     const sections = useMemo(() => {
         const base = [
@@ -136,9 +155,11 @@ export function ReplayPage() {
             { id: 'stats', label: 'Stats' },
             { id: 'titles', label: 'Top Titles' }
         ]
-        if (hasGenres) {
-            base.push({ id: 'genres', label: 'Genres' })
-        }
+        if (hasGenres) base.push({ id: 'genres', label: 'Genres' })
+        if (hasCast) base.push({ id: 'cast', label: 'Cast & Crew' })
+        if (hasFranchises) base.push({ id: 'franchises', label: 'Universes' })
+        if (hasEras) base.push({ id: 'eras', label: 'Eras' })
+        if (hasMoments) base.push({ id: 'moments', label: 'Moments' })
         if (!isSpecificMonth) {
             base.push({ id: 'months', label: 'Timeline' })
         }
@@ -148,7 +169,7 @@ export function ReplayPage() {
             { id: 'share', label: 'Share Card' }
         )
         return base
-    }, [hasGenres, isSpecificMonth])
+    }, [hasGenres, hasCast, hasFranchises, hasEras, hasMoments, isSpecificMonth])
 
     useEffect(() => {
         setActiveSection(prev => (sections.some(s => s.id === prev) ? prev : 'hero'))
@@ -339,7 +360,33 @@ export function ReplayPage() {
                         />
                     </div>
 
-                    <div className="w-1/4 md:w-1/3 flex justify-end pointer-events-none" />
+                    <div className="w-1/4 md:w-1/3 flex justify-end pointer-events-auto">
+                        <div className="inline-flex items-center gap-0.5 p-1 rounded-full bg-white/5 md:bg-[#151520] backdrop-blur-md border border-white/10 shadow-xl">
+                            {([
+                                { id: 'scroll', label: 'Scroll', Icon: ScrollText },
+                                { id: 'story', label: 'Story', Icon: Layers },
+                            ] as const).map(({ id, label, Icon }) => {
+                                const active = viewMode === id
+                                return (
+                                    <button
+                                        key={id}
+                                        type="button"
+                                        aria-pressed={active}
+                                        aria-label={`${label} mode`}
+                                        onClick={() => setViewMode(id)}
+                                        className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] font-bold uppercase tracking-wider transition-all"
+                                        style={{
+                                            background: active ? 'white' : 'transparent',
+                                            color: active ? 'black' : 'rgba(255,255,255,0.55)',
+                                        }}
+                                    >
+                                        <Icon className="w-3.5 h-3.5" />
+                                        <span className="hidden sm:inline">{label}</span>
+                                    </button>
+                                )
+                            })}
+                        </div>
+                    </div>
                 </div>
 
 
@@ -528,7 +575,8 @@ export function ReplayPage() {
                         </button>
                     </div>
 
-                    {/* SECTION NAVIGATION - FLOATING LEFT PILL */}
+                    {/* SECTION NAVIGATION - FLOATING LEFT PILL (Scroll mode only) */}
+                    {viewMode === 'scroll' && (
                     <div className="fixed top-1/2 left-6 -translate-y-1/2 z-50 flex flex-col gap-3 p-2 bg-white/5 border border-white/10 shadow-2xl rounded-full hidden md:flex backdrop-blur-md items-center">
                         <button
                             type="button"
@@ -577,9 +625,39 @@ export function ReplayPage() {
                             <ChevronDown className="w-5 h-5" />
                         </button>
                     </div>
+                    )}
 
-                    {/* Account switches swap instantly (plain keyed div, no exit ghost);
-                        year/month switches within an account keep the animated transition. */}
+                    {viewMode === 'story' ? (
+                        <ReplayStoryDeck
+                            key={`${selectedAccountId}|${activeSelectedYear}`}
+                            onExitStory={() => setViewMode('scroll')}
+                            slides={([
+                                {
+                                    id: 'hero',
+                                    label: 'Summary',
+                                    content: (
+                                        <div>
+                                            <ReplayHero data={replayData} userName={userName} />
+                                            <ReplayYearInNumbers data={replayData} />
+                                        </div>
+                                    ),
+                                },
+                                { id: 'stats', label: 'Stats', content: <ReplayStats data={replayData} estimatedHours={replayData.estimatedHours} /> },
+                                { id: 'titles', label: 'Top Titles', content: <ReplayTopTitles data={replayData} allTimeData={allTimeData} /> },
+                                ...(hasGenres ? [{ id: 'genres', label: 'Genres', content: <ReplayGenres data={replayData} /> }] : []),
+                                ...(hasCast ? [{ id: 'cast', label: 'Cast & Crew', content: <ReplayCastAndCrew data={replayData} /> }] : []),
+                                ...(hasFranchises ? [{ id: 'franchises', label: 'Universes', content: <ReplayFranchises data={replayData} /> }] : []),
+                                ...(hasEras ? [{ id: 'eras', label: 'Eras', content: <ReplayEras data={replayData} /> }] : []),
+                                ...(hasMoments ? [{ id: 'moments', label: 'Moments', content: <ReplayMoments data={replayData} /> }] : []),
+                                ...(!isSpecificMonth ? [{ id: 'months', label: 'Timeline', content: <ReplayMonths data={replayData} /> }] : []),
+                                { id: 'milestones', label: 'Milestones', content: <ReplayMilestones data={replayData} /> },
+                                { id: 'insights', label: 'Insights', content: <ReplayInsights data={replayData} /> },
+                                { id: 'share', label: 'Share Card', content: <div className="py-12"><ReplayShareCard data={replayData} userName={userName} /></div> },
+                            ] satisfies ReplayStorySlide[])}
+                        />
+                    ) : (
+                    /* Account switches swap instantly (plain keyed div, no exit ghost);
+                       year/month switches within an account keep the animated transition. */
                     <div key={selectedAccountId}>
                         <AnimatePresence mode="wait">
                             <motion.div
@@ -595,6 +673,10 @@ export function ReplayPage() {
                                 <div id="section-stats"><ReplayStats data={replayData} estimatedHours={replayData.estimatedHours} /></div>
                                 <div id="section-titles"><ReplayTopTitles data={replayData} allTimeData={allTimeData} /></div>
                                 {hasGenres && <div id="section-genres"><ReplayGenres data={replayData} /></div>}
+                                {hasCast && <div id="section-cast"><ReplayCastAndCrew data={replayData} /></div>}
+                                {hasFranchises && <div id="section-franchises"><ReplayFranchises data={replayData} /></div>}
+                                {hasEras && <div id="section-eras"><ReplayEras data={replayData} /></div>}
+                                {hasMoments && <div id="section-moments"><ReplayMoments data={replayData} /></div>}
                                 {!isSpecificMonth && <div id="section-months"><ReplayMonths data={replayData} /></div>}
                                 <div id="section-milestones"><ReplayMilestones data={replayData} /></div>
                                 <div id="section-insights"><ReplayInsights data={replayData} /></div>
@@ -604,6 +686,7 @@ export function ReplayPage() {
                             </motion.div>
                         </AnimatePresence>
                     </div>
+                    )}
                 </div>
 
 

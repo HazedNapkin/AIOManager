@@ -1,6 +1,7 @@
 import type { HistoryEntry } from '../hooks/useWatchHistory.ts'
 import type { ActivityItem } from '../types/activity.ts'
 import type { ActivityRowsMemo } from './activity-utils.ts'
+import type { SlimCinemeta } from './cinemeta-slim-store.ts'
 import { computeReplayData, type ReplayDataWithEstimate } from './compute-replay-data.ts'
 import { ReplayResultCache, replayClockKey } from './replay-result-cache.ts'
 import { createWorkspaceResetSubscription } from './workspace-reset-subscription.ts'
@@ -48,9 +49,11 @@ export function cachedReplayData(
     period: number | string,
     canonical: ReadonlyMap<string, string | undefined>,
     now = new Date(),
+    metaById?: ReadonlyMap<string, SlimCinemeta>,
 ): ReplayDataWithEstimate {
     workspaceSubscription.ensure()
-    return results.get(items, period, canonical, replayClockKey(now), () => computeReplayData(items, period, { canonicalConnections: canonical, now }))
+    const clockKey = `${replayClockKey(now)}|m${metaById?.size ?? 0}`
+    return results.get(items, period, canonical, clockKey, () => computeReplayData(items, period, { canonicalConnections: canonical, now, metaById }))
 }
 
 export type ReplayViewState = 'loading' | 'empty' | 'ready'

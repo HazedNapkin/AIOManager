@@ -162,11 +162,75 @@ async function resolveSlimPersistence(): Promise<CinemetaSlimPersistence | null>
     return slimPersistence
 }
 
+function parseReleaseYear(meta: CinemetaMeta): number | undefined {
+    const raw = meta.year || meta.released
+    if (typeof raw !== 'string') return undefined
+    const match = raw.match(/\b(18[89]\d|19\d\d|20\d\d|2100)\b/)
+    if (!match) return undefined
+    const yr = Number(match[1])
+    return Number.isInteger(yr) ? yr : undefined
+}
+
+function parseImdbRating(meta: CinemetaMeta): number | undefined {
+    if (typeof meta.imdbRating !== 'string') return undefined
+    const parsed = Number.parseFloat(meta.imdbRating)
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 10) return undefined
+    return Math.round(parsed * 10) / 10
+}
+
+function parseCastNames(meta: CinemetaMeta): string[] {
+    if (!Array.isArray(meta.cast)) return []
+    const seen = new Set<string>()
+    const names: string[] = []
+    for (const member of meta.cast) {
+        const name = member?.name?.trim()
+        if (!name || seen.has(name)) continue
+        seen.add(name)
+        names.push(name)
+        if (names.length >= 6) break
+    }
+    return names
+}
+
+function parseDirectorNames(meta: CinemetaMeta): string[] {
+    const raw = meta.director
+    const list = Array.isArray(raw)
+        ? raw.map(d => (typeof d === 'string' ? d.trim() : d?.name?.trim() || ''))
+        : typeof raw === 'string'
+            ? raw.split(',').map(s => s.trim())
+            : []
+    const seen = new Set<string>()
+    const names: string[] = []
+    for (const name of list) {
+        if (!name || seen.has(name)) continue
+        seen.add(name)
+        names.push(name)
+        if (names.length >= 4) break
+    }
+    return names
+}
+
 export function toSlimCinemeta(meta: CinemetaMeta | null | undefined): SlimCinemeta | null {
     const name = meta?.name?.trim()
     if (!meta || !name) return null
     const genres = parseCinemetaGenres(meta)
-    return { name, poster: meta.poster, genres: genres.length ? genres : undefined, type: meta.type }
+    const cast = parseCastNames(meta)
+    const directors = parseDirectorNames(meta)
+    const year = parseReleaseYear(meta)
+    const imdbRating = parseImdbRating(meta)
+    const collection = meta.collection?.name?.trim() || undefined
+    return {
+        name,
+        poster: meta.poster,
+        genres: genres.length ? genres : undefined,
+        type: meta.type,
+        cast: cast.length ? cast : undefined,
+        directors: directors.length ? directors : undefined,
+        year,
+        imdbRating,
+        collection,
+        enriched: true,
+    }
 }
 
 const persistSlim = (imdbId: string, meta: CinemetaMeta) => {
@@ -519,6 +583,33 @@ export async function fetchCinemetaSlimResult(imdbId: string, type?: string): Pr
         for (const mediaType of mediaTypes) {
             const persisted = await store?.get(imdbId, mediaType)
             if (persisted?.kind === 'hit') return { slim: persisted.value, transient: false }
+            if (persisted?.kind === 'absent') absent++
+        }
+        if (absent === mediaTypes.length) return { slim: null, transient: false }
+    } catch {
+        // Persistence is an optimization: fall through to the network.
+    }
+    const { meta, transient, skipped } = await lookupCinemetaDetail(imdbId, type)
+    return { slim: toSlimCinemeta(meta), transient: !meta && transient, skipped: !meta && skipped }
+}
+
+/** Like fetchCinemetaSlimResult, but upgrades v1 slim entries lacking cast/director/year/rating. */
+export async function fetchCinemetaEnrichedResult(imdbId: string, type?: string): Promise<{ slim: SlimCinemeta | null; transient: boolean; skipped?: boolean }> {
+    if (!imdbId || !imdbId.startsWith('tt')) return { slim: null, transient: false }
+    const cached = cinemetaCache.get(imdbId)
+    if (cached && Date.now() - cached.fetchedAt < CINEMETA_TTL) {
+        setBounded(cinemetaCache, imdbId, cached, CINEMETA_CACHE_MAX)
+        return { slim: toSlimCinemeta(cached.meta), transient: false }
+    }
+    const mediaTypes = cinemetaMediaTypes(type)
+    try {
+        const store = await resolveSlimPersistence()
+        let absent = 0
+        for (const mediaType of mediaTypes) {
+            const persisted = await store?.get(imdbId, mediaType)
+            if (persisted?.kind === 'hit' && persisted.value.enriched) {
+                return { slim: persisted.value, transient: false }
+            }
             if (persisted?.kind === 'absent') absent++
         }
         if (absent === mediaTypes.length) return { slim: null, transient: false }
