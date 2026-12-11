@@ -1,5 +1,6 @@
 import { deflateSync, inflateSync, strFromU8, strToU8 } from 'fflate'
 import type {
+    GenreStat,
     ReplayData,
     RankedTitle,
     Milestone,
@@ -125,6 +126,7 @@ export function encodeReplayShare(data: ReplayData): string {
             idxOf(data.bookends.last.title),
             data.bookends.last.date,
         ] : null,
+        (data.topGenresByHours || []).slice(0, 10).map(g => [g.genre, g.count, Math.round(g.percentage), g.color, Math.round((g.hours ?? 0) * 10) / 10]),
     ]
     const payload = [
         SHARE_CODEC_VERSION,
@@ -143,7 +145,7 @@ export function encodeReplayShare(data: ReplayData): string {
         (data.discoveries || []).slice(0, 10).map(idxOf),
         (data.marathonTitles || []).slice(0, 10).map(idxOf),
         (data.hiddenGems || []).slice(0, 10).map(idxOf),
-        data.topGenres.slice(0, 10).map(g => [g.genre, g.count, Math.round(g.percentage), g.color]),
+        data.topGenres.slice(0, 10).map(g => [g.genre, g.count, Math.round(g.percentage), g.color, Math.round((g.hours ?? 0) * 10) / 10]),
         (data.heroPosterArt || []).slice(0, 24).map(url => url?.match(/tt(\d+)/)?.[1]).filter(Boolean),
         data.monthlyBreakdown.map(m => [
             m.totalTitles,
@@ -225,6 +227,16 @@ function buildPool(tp: unknown): RankedTitle[] {
     })
 }
 
+function decodeGenres(raw: unknown): GenreStat[] {
+    return ((Array.isArray(raw) ? raw : []) as Row[]).map(arr => ({
+        genre: String(arr[0] ?? ''),
+        count: arr[1] as number,
+        percentage: arr[2] as number,
+        color: typeof arr[3] === 'string' && HEX_COLOR.test(arr[3]) ? arr[3] : '#6366f1',
+        ...(typeof arr[4] === 'number' ? { hours: arr[4] } : {}),
+    }))
+}
+
 function common(pool: RankedTitle[], o: {
     y: unknown; tt: unknown; th: unknown; tg: unknown; ls: unknown; apm: unknown; dp: unknown; tud: unknown; pers: unknown; pd: unknown
     t: unknown; ds: unknown; mt: unknown; hg: unknown; g: unknown; hpa: unknown; mb: unknown; hd: unknown; dd: unknown; yoy: unknown; ph: unknown; pdb: unknown
@@ -244,12 +256,7 @@ function common(pool: RankedTitle[], o: {
             const base = pick(arr[0])
             return base ? { ...base, totalHours: arr[1] as number, watchCount: o.full ? arr[2] as number : 0, rank: i + 1 } : null
         }).filter((t): t is RankedTitle => !!t),
-        topGenres: ((o.g || []) as Row[]).map(arr => ({
-            genre: String(arr[0] ?? ''),
-            count: arr[1] as number,
-            percentage: arr[2] as number,
-            color: typeof arr[3] === 'string' && HEX_COLOR.test(arr[3]) ? arr[3] : '#6366f1',
-        })),
+        topGenres: decodeGenres(o.g),
         monthlyBreakdown: ((o.mb || []) as Row[]).map((arr, i) => {
             const year = typeof y === 'number' ? y : Number(String(y).split('-')[0]) || new Date().getFullYear()
             const mTitles = ((arr[2] || []) as unknown[]).map((idx, r) => {
@@ -337,6 +344,7 @@ function decodeV8Extra(pool: RankedTitle[], extra: unknown): Partial<ReplayData>
         rawFormat,
         rawBiggestDay,
         rawBookends,
+        rawGenresByHours,
     ] = extra
 
     const topFranchises: FranchiseStat[] = Array.isArray(rawFranchises)
@@ -431,6 +439,9 @@ function decodeV8Extra(pool: RankedTitle[], extra: unknown): Partial<ReplayData>
         topActorsByHours: decodePeople(rawActorsByHours),
         topDirectors: decodePeople(rawDirectors),
         topDirectorsByHours: decodePeople(rawDirectorsByHours),
+        ...(Array.isArray(rawGenresByHours) && rawGenresByHours.length > 0
+            ? { topGenresByHours: decodeGenres(rawGenresByHours) }
+            : {}),
         topFranchises,
         decadeDistribution,
         oldestTitle: decodeYearTitle(rawOldest),

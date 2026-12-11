@@ -12,7 +12,8 @@ export interface RankedTitle {
 
 export interface GenreStat {
     genre: string
-    count: number
+    count: number // unique titles carrying this genre
+    hours?: number // watch time across those titles
     percentage: number
     color: string
 }
@@ -139,7 +140,8 @@ export interface ReplayData {
     longestStreak: number
     avgTitlesPerMonth: number
     topTitles: RankedTitle[]
-    topGenres: GenreStat[]
+    topGenres: GenreStat[] // ranked by unique titles
+    topGenresByHours?: GenreStat[] // ranked by watch time; percentage is share of hours
     monthlyBreakdown: MonthStat[]
     discoveries: RankedTitle[]
     marathonTitles: RankedTitle[]

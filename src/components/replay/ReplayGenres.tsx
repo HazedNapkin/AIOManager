@@ -1,20 +1,36 @@
+import { useState } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
-import { ReplayData } from '@/types/ReplayTypes'
+import { GenreStat, ReplayData } from '@/types/ReplayTypes'
 
 interface ReplayGenresProps {
     data: ReplayData
 }
 
+type SortMode = 'titles' | 'hours'
+
 export function ReplayGenres({ data }: ReplayGenresProps) {
     const reduceMotion = useReducedMotion()
-    const genres = data.topGenres || []
+    const [mode, setMode] = useState<SortMode>('titles')
+    // Older share links carry no by-hours ranking; fall back to the titles ranking there.
+    const hasHours = (data.topGenresByHours?.length ?? 0) > 0
+    const activeMode: SortMode = hasHours ? mode : 'titles'
+    const genres = (activeMode === 'hours' ? data.topGenresByHours : data.topGenres) || []
     if (genres.length === 0) return null
+
+    const valueOf = (g: GenreStat) => (activeMode === 'hours' ? g.hours ?? 0 : g.count)
+    const titlesLabel = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'title' : 'titles'}`
+    const hoursLabel = (h: number | undefined) => `${Math.round(h ?? 0).toLocaleString()}h`
+    const primaryLabel = (g: GenreStat) => (activeMode === 'hours' ? hoursLabel(g.hours) : titlesLabel(g.count))
+    const detailLabel = (g: GenreStat) => {
+        if (activeMode === 'hours') return `${hoursLabel(g.hours)} · ${titlesLabel(g.count)}`
+        return g.hours !== undefined ? `${titlesLabel(g.count)} · ${hoursLabel(g.hours)}` : titlesLabel(g.count)
+    }
 
     const topGenre = genres[0]
     const displayGenres = genres.slice(0, 8)
     const spectrumGenres = genres.slice(0, 6)
-    const spectrumTotal = spectrumGenres.reduce((sum, g) => sum + g.count, 0) || 1
-    const maxCount = Math.max(topGenre.count, 1)
+    const spectrumTotal = spectrumGenres.reduce((sum, g) => sum + valueOf(g), 0) || 1
+    const maxCount = Math.max(valueOf(topGenre), 1)
     const totalGenres = data.totalGenres || genres.length
     const runnersUp = genres.slice(1, 3)
 
@@ -31,6 +47,32 @@ export function ReplayGenres({ data }: ReplayGenresProps) {
                     <p className="text-white/70 font-bold mt-2 uppercase text-sm">
                         {totalGenres} {totalGenres === 1 ? 'genre' : 'genres'} explored · led by {topGenre.genre}
                     </p>
+
+                    {hasHours && (
+                        <div className="mt-6 inline-flex items-center gap-1 p-1 rounded-full bg-white/5 border border-white/10">
+                            {([
+                                { id: 'titles', label: 'By Titles' },
+                                { id: 'hours', label: 'By Hours' },
+                            ] as const).map(opt => {
+                                const active = mode === opt.id
+                                return (
+                                    <button
+                                        key={opt.id}
+                                        type="button"
+                                        aria-pressed={active}
+                                        onClick={() => setMode(opt.id)}
+                                        className="px-4 py-1.5 rounded-full text-xs font-bold uppercase tracking-wider transition-all"
+                                        style={{
+                                            background: active ? 'white' : 'transparent',
+                                            color: active ? 'black' : 'rgba(255,255,255,0.6)',
+                                        }}
+                                    >
+                                        {opt.label}
+                                    </button>
+                                )
+                            })}
+                        </div>
+                    )}
                 </motion.div>
 
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
@@ -106,7 +148,7 @@ export function ReplayGenres({ data }: ReplayGenresProps) {
                                         textTransform: 'uppercase',
                                     }}
                                 >
-                                    of watches · {topGenre.count.toLocaleString()} {topGenre.count === 1 ? 'play' : 'plays'}
+                                    {activeMode === 'hours' ? 'of watch time' : 'of titles'} · {primaryLabel(topGenre)}
                                 </span>
                             </div>
 
@@ -159,7 +201,7 @@ export function ReplayGenres({ data }: ReplayGenresProps) {
                                                     marginTop: '2px',
                                                 }}
                                             >
-                                                {g.percentage}% · {g.count.toLocaleString()}
+                                                {g.percentage}% · {primaryLabel(g)}
                                             </div>
                                         </div>
                                     ))}
@@ -185,7 +227,7 @@ export function ReplayGenres({ data }: ReplayGenresProps) {
                             </div>
                             <div className="flex gap-[2px] h-3 rounded-full overflow-hidden bg-white/5">
                                 {spectrumGenres.map((g, i) => {
-                                    const share = (g.count / spectrumTotal) * 100
+                                    const share = (valueOf(g) / spectrumTotal) * 100
                                     return (
                                         <motion.div
                                             key={g.genre}
@@ -235,7 +277,7 @@ export function ReplayGenres({ data }: ReplayGenresProps) {
                         <div className="space-y-3.5">
                             {displayGenres.map((g, i) => {
                                 const isTop = i === 0
-                                const barWidth = Math.max(6, Math.round((g.count / maxCount) * 100))
+                                const barWidth = Math.max(6, Math.round((valueOf(g) / maxCount) * 100))
                                 return (
                                     <motion.div
                                         key={g.genre}
@@ -286,7 +328,7 @@ export function ReplayGenres({ data }: ReplayGenresProps) {
                                                         color: 'rgba(255,255,255,0.45)',
                                                     }}
                                                 >
-                                                    {g.count.toLocaleString()} {g.count === 1 ? 'play' : 'plays'}
+                                                    {detailLabel(g)}
                                                 </span>
                                                 <span
                                                     style={{

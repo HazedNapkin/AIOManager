@@ -137,11 +137,11 @@ export function computeReplayData(
         item: ActivityItem,
         count: number,
         totalHours: number,
-        years: Set<number>
+        years: Set<number>,
+        genres?: string[]
     }>()
 
-    const genreMap = new Map<string, number>()
-    let itemsWithGenres = 0
+    const genreMap = new Map<string, { titles: number; hours: number }>()
     const monthMap = new Map<string, {
         titles: Set<string>,
         hours: number,
@@ -163,19 +163,8 @@ export function computeReplayData(
         current.totalHours += hours
         const watchYear = toDate(item).getFullYear()
         if (isPlausibleWatchMs(watchYear)) current.years.add(watchYear)
+        if (!current.genres?.length && item.genres?.length) current.genres = item.genres
         titleMap.set(uniqueId, current)
-
-        const rawGenres = item.genres && item.genres.length > 0 ? item.genres : metaById?.get(item.itemId)?.genres
-        if (rawGenres && rawGenres.length > 0) {
-            const seenGenres = new Set<string>()
-            for (const rawGenre of rawGenres) {
-                const genre = typeof rawGenre === 'string' ? rawGenre.trim() : ''
-                if (!genre || seenGenres.has(genre)) continue
-                seenGenres.add(genre)
-                genreMap.set(genre, (genreMap.get(genre) || 0) + 1)
-            }
-            if (seenGenres.size > 0) itemsWithGenres++
-        }
     })
 
     timedPeriodHoursRows.forEach(item => {
@@ -208,14 +197,45 @@ export function computeReplayData(
         .sort((a, b) => b.totalHours - a.totalHours || b.watchCount - a.watchCount)
         .map((t, i) => ({ ...t, rank: i + 1 }))
 
-    const topGenres: GenreStat[] = Array.from(genreMap.entries())
-        .map(([genre, count]) => ({
+    // Genres are tallied per unique title (a show binged for 40 episodes counts once), with
+    // each title's watch time credited to every genre it carries for the by-hours view.
+    let titlesWithGenres = 0
+    let hoursWithGenres = 0
+    titleMap.forEach((data, itemId) => {
+        const rawGenres = data.genres && data.genres.length > 0 ? data.genres : metaById?.get(itemId)?.genres
+        if (!rawGenres || rawGenres.length === 0) return
+        const seenGenres = new Set<string>()
+        for (const rawGenre of rawGenres) {
+            const genre = typeof rawGenre === 'string' ? rawGenre.trim() : ''
+            if (!genre || seenGenres.has(genre)) continue
+            seenGenres.add(genre)
+            const entry = genreMap.get(genre) || { titles: 0, hours: 0 }
+            entry.titles++
+            entry.hours += data.totalHours
+            genreMap.set(genre, entry)
+        }
+        if (seenGenres.size > 0) {
+            titlesWithGenres++
+            hoursWithGenres += data.totalHours
+        }
+    })
+
+    const genreStats: GenreStat[] = Array.from(genreMap.entries())
+        .map(([genre, g]) => ({
             genre,
-            count,
-            percentage: itemsWithGenres > 0 ? Math.min(100, Math.round((count / itemsWithGenres) * 100)) : 0,
+            count: g.titles,
+            hours: Math.round(g.hours * 10) / 10,
+            percentage: titlesWithGenres > 0 ? Math.min(100, Math.round((g.titles / titlesWithGenres) * 100)) : 0,
             color: getGenreColor(genre)
         }))
-        .sort((a, b) => b.count - a.count || a.genre.localeCompare(b.genre))
+    const topGenres: GenreStat[] = [...genreStats]
+        .sort((a, b) => b.count - a.count || (b.hours ?? 0) - (a.hours ?? 0) || a.genre.localeCompare(b.genre))
+    const topGenresByHours: GenreStat[] = genreStats
+        .map(g => ({
+            ...g,
+            percentage: hoursWithGenres > 0 ? Math.min(100, Math.round(((g.hours ?? 0) / hoursWithGenres) * 100)) : 0,
+        }))
+        .sort((a, b) => (b.hours ?? 0) - (a.hours ?? 0) || b.count - a.count || a.genre.localeCompare(b.genre))
 
     const months: MonthStat[] = []
     if (targetYear !== 'all-time' && !isSpecificMonth) {
@@ -729,6 +749,7 @@ export function computeReplayData(
         avgTitlesPerMonth: Math.round(titleMap.size / (isSpecificMonth ? 1 : Math.max(1, monthsWithPlays))),
         topTitles: rankedTitles,
         topGenres,
+        topGenresByHours,
         monthlyBreakdown: months,
         discoveries,
         marathonTitles,
