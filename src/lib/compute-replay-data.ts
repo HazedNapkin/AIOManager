@@ -15,6 +15,7 @@ import {
     RatingProfile,
     FormatSplit,
     BiggestDayStat,
+    BiggestDayEntry,
     ReplayBookends,
 } from '@/types/ReplayTypes'
 import type { SlimCinemeta } from './cinemeta-slim-store.ts'
@@ -683,19 +684,21 @@ export function computeReplayData(
     // 7. Biggest Binge Day
     let biggestDay: BiggestDayStat | null = null
     if (timedPeriodHoursRows.length > 0) {
-        const dayMap = new Map<string, { hours: number; playCount: number; titleIds: Set<string> }>()
+        type DayEntry = { hours: number; playCount: number; titleIds: Set<string>; plays: ActivityItem[] }
+        const dayMap = new Map<string, DayEntry>()
         for (const item of timedPeriodHoursRows) {
             const key = localDayKey(toDate(item))
-            const entry = dayMap.get(key) || { hours: 0, playCount: 0, titleIds: new Set<string>() }
+            const entry = dayMap.get(key) || { hours: 0, playCount: 0, titleIds: new Set<string>(), plays: [] }
             entry.hours += (timeByRow.get(item) ?? 0) / 3600000
             if (countsAsPlay(item)) {
                 entry.playCount++
                 entry.titleIds.add(item.itemId)
+                entry.plays.push(item)
             }
             dayMap.set(key, entry)
         }
         let bestKey = ''
-        let best: { hours: number; playCount: number; titleIds: Set<string> } | null = null
+        let best: DayEntry | null = null
         for (const [key, entry] of dayMap.entries()) {
             if (entry.playCount === 0) continue
             if (!best || entry.hours > best.hours || (entry.hours === best.hours && entry.playCount > best.playCount)) {
@@ -707,12 +710,26 @@ export function computeReplayData(
             const titles = Array.from(best.titleIds)
                 .map(id => rankedById.get(id))
                 .filter((t): t is RankedTitle => !!t)
-                .slice(0, 5)
+            const entries: BiggestDayEntry[] = [...best.plays]
+                .sort((a, b) => toDate(a).getTime() - toDate(b).getTime())
+                .flatMap(item => {
+                    const title = rankedById.get(item.itemId)
+                    if (!title) return []
+                    const d = toDate(item)
+                    return [{
+                        title,
+                        minuteOfDay: d.getHours() * 60 + d.getMinutes(),
+                        ...(item.season !== undefined ? { season: item.season } : {}),
+                        ...(item.episode !== undefined ? { episode: item.episode } : {}),
+                        minutes: Math.round((timeByRow.get(item) ?? 0) / 60000),
+                    }]
+                })
             biggestDay = {
                 date: bestKey,
                 hours: Math.round(best.hours * 10) / 10,
                 playCount: best.playCount,
                 titles,
+                entries,
             }
         }
     }

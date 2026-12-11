@@ -119,6 +119,10 @@ export function encodeReplayShare(data: ReplayData): string {
             Math.round(data.biggestDay.hours * 10) / 10,
             data.biggestDay.playCount,
             (data.biggestDay.titles || []).slice(0, 4).map(idxOf).filter(i => i !== -1),
+            (data.biggestDay.entries || []).slice(0, 60).flatMap(e => {
+                const idx = idxOf(e.title)
+                return idx === -1 ? [] : [[idx, e.minuteOfDay, e.season ?? null, e.episode ?? null, e.minutes]]
+            }),
         ] : null,
         data.bookends ? [
             idxOf(data.bookends.first.title),
@@ -419,6 +423,21 @@ function decodeV8Extra(pool: RankedTitle[], extra: unknown): Partial<ReplayData>
             hours: Number(rawBiggestDay[1] ?? 0),
             playCount: Number(rawBiggestDay[2] ?? 0),
             titles: pickList(rawBiggestDay[3]),
+            ...(Array.isArray(rawBiggestDay[4]) && rawBiggestDay[4].length > 0
+                ? {
+                    entries: (rawBiggestDay[4] as Row[]).flatMap(r => {
+                        const title = pick(r[0])
+                        if (!title) return []
+                        return [{
+                            title,
+                            minuteOfDay: Number(r[1] ?? 0),
+                            ...(typeof r[2] === 'number' ? { season: r[2] } : {}),
+                            ...(typeof r[3] === 'number' ? { episode: r[3] } : {}),
+                            minutes: Number(r[4] ?? 0),
+                        }]
+                    }),
+                }
+                : {}),
         }
         : null
 

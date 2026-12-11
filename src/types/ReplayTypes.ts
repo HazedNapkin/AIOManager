@@ -115,11 +115,20 @@ export interface FormatSplit {
     seriesHours: number
 }
 
+export interface BiggestDayEntry {
+    title: RankedTitle
+    minuteOfDay: number // local time the watch was logged, minutes after midnight
+    season?: number
+    episode?: number
+    minutes: number // watch time credited to this play
+}
+
 export interface BiggestDayStat {
     date: string
     hours: number
     playCount: number
     titles: RankedTitle[]
+    entries?: BiggestDayEntry[] // every play that day, in watch order
 }
 
 export interface BookendWatch {

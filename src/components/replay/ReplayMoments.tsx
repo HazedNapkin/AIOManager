@@ -1,5 +1,6 @@
-import { motion, useReducedMotion } from 'framer-motion'
-import { ReplayData } from '@/types/ReplayTypes'
+import { useState } from 'react'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
+import { BiggestDayEntry, ReplayData } from '@/types/ReplayTypes'
 import { Poster } from '@/components/common/Poster'
 
 interface ReplayMomentsProps {
@@ -16,9 +17,33 @@ function formatIsoDate(dateKey: string): string {
     })
 }
 
+function formatMinuteOfDay(minuteOfDay: number): string {
+    const d = new Date(2000, 0, 1, Math.floor(minuteOfDay / 60), minuteOfDay % 60)
+    return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+}
+
+function formatEntryLength(minutes: number): string {
+    if (minutes <= 0) return ''
+    if (minutes < 60) return `${minutes}m`
+    const h = Math.floor(minutes / 60)
+    const m = minutes % 60
+    return m > 0 ? `${h}h ${m}m` : `${h}h`
+}
+
+function episodeLabel(entry: BiggestDayEntry): string {
+    if (entry.season === undefined && entry.episode === undefined) return ''
+    const s = entry.season !== undefined ? `S${entry.season}` : ''
+    const e = entry.episode !== undefined ? `E${entry.episode}` : ''
+    return `${s}${e}`
+}
+
 export function ReplayMoments({ data }: ReplayMomentsProps) {
     const reduceMotion = useReducedMotion()
     const { biggestDay, bookends, formatSplit, ratingProfile } = data
+    const [dayExpanded, setDayExpanded] = useState(false)
+    const dayEntries = biggestDay?.entries ?? []
+    const canExpandDay = dayEntries.length > 0
+    const toggleDay = () => { if (canExpandDay) setDayExpanded(v => !v) }
 
     const hasFormat = !!formatSplit && (formatSplit.movieCount > 0 || formatSplit.seriesCount > 0)
     const hasAny = !!biggestDay || !!bookends || hasFormat || !!ratingProfile
@@ -54,11 +79,25 @@ export function ReplayMoments({ data }: ReplayMomentsProps) {
                     {/* Biggest Binge Day */}
                     {biggestDay && (
                         <motion.div
+                            layout={!reduceMotion}
                             initial={reduceMotion ? false : { opacity: 0, y: 24 }}
                             whileInView={{ opacity: 1, y: 0 }}
                             viewport={{ once: true }}
-                            transition={{ duration: 0.7 }}
-                            className="relative overflow-hidden flex flex-col justify-between"
+                            transition={{ duration: 0.7, layout: { duration: 0.35, ease: [0.23, 1, 0.32, 1] } }}
+                            className={`relative overflow-hidden flex flex-col justify-between text-left ${dayExpanded ? 'md:col-span-2' : ''} ${canExpandDay ? 'cursor-pointer transition-[border-color] hover:border-pink-400/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-pink-400' : ''}`}
+                            {...(canExpandDay ? {
+                                role: 'button',
+                                tabIndex: 0,
+                                'aria-expanded': dayExpanded,
+                                'aria-label': dayExpanded ? 'Collapse biggest binge day' : 'Show everything watched on your biggest binge day',
+                                onClick: toggleDay,
+                                onKeyDown: (e: React.KeyboardEvent) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault()
+                                        toggleDay()
+                                    }
+                                },
+                            } : {})}
                             style={{
                                 borderRadius: '32px',
                                 padding: '32px',
@@ -129,6 +168,57 @@ export function ReplayMoments({ data }: ReplayMomentsProps) {
                                     <div className="min-w-0 text-xs text-white/60 line-clamp-2">
                                         {biggestDay.titles.map(t => t.name).join(' · ')}
                                     </div>
+                                </div>
+                            )}
+
+                            <AnimatePresence initial={false}>
+                                {dayExpanded && (
+                                    <motion.ol
+                                        key="day-timeline"
+                                        initial={reduceMotion ? false : { opacity: 0, height: 0 }}
+                                        animate={{ opacity: 1, height: 'auto' }}
+                                        exit={reduceMotion ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                                        transition={{ duration: 0.3, ease: [0.23, 1, 0.32, 1] }}
+                                        className="mt-6 pt-5 border-t border-white/10 sm:columns-2 gap-x-6 overflow-hidden"
+                                    >
+                                        {dayEntries.map((entry, idx) => {
+                                            const ep = episodeLabel(entry)
+                                            const length = formatEntryLength(entry.minutes)
+                                            return (
+                                                <li key={`${entry.title.itemId}-${idx}`} className="flex items-center gap-3 min-w-0 mb-2.5 break-inside-avoid">
+                                                    <span className="w-16 shrink-0 text-[11px] font-bold tabular-nums text-pink-300/80">
+                                                        {formatMinuteOfDay(entry.minuteOfDay)}
+                                                    </span>
+                                                    <div
+                                                        className="w-7 shrink-0 rounded-md overflow-hidden bg-white/5"
+                                                        style={{ aspectRatio: '2/3' }}
+                                                    >
+                                                        <Poster
+                                                            src={entry.title.poster}
+                                                            itemId={entry.title.itemId}
+                                                            itemType={entry.title.type}
+                                                            alt=""
+                                                            className="w-full h-full object-cover"
+                                                        />
+                                                    </div>
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="truncate text-sm font-bold text-white">{entry.title.name}</div>
+                                                        {(ep || length) && (
+                                                            <div className="text-[11px] font-semibold text-white/50">
+                                                                {[ep, length].filter(Boolean).join(' · ')}
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                </li>
+                                            )
+                                        })}
+                                    </motion.ol>
+                                )}
+                            </AnimatePresence>
+
+                            {canExpandDay && (
+                                <div className="mt-5 text-[11px] font-bold uppercase tracking-[0.2em] text-pink-300/70">
+                                    {dayExpanded ? 'Hide timeline ▴' : `See all ${dayEntries.length} ${dayEntries.length === 1 ? 'watch' : 'watches'} ▾`}
                                 </div>
                             )}
                         </motion.div>
